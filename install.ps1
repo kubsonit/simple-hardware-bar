@@ -29,7 +29,11 @@ if (-not (Test-Path "$target\IntelMSR.bin")) {
         } finally { $archive.Dispose() }
     } finally { Remove-Item $zip }
 }
-Copy-Item "$PSScriptRoot\SimpleHardwareBar.exe" $target -Force
+# Windows can keep the old file locked for a moment after the program exits.
+for ($try = 1; ; $try++) {
+    try { Copy-Item "$PSScriptRoot\SimpleHardwareBar.exe" $target -Force; break }
+    catch [IO.IOException] { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
+}
 
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
