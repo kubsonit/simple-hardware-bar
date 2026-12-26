@@ -5,6 +5,7 @@ A tiny Windows 11 program that shows live hardware readings on the taskbar:
 - **CPU**: name, temperature, load
 - **GPU**: name, temperature, load
 - **RAM**: used / total in GB and percent
+- **NET**: upload (↑) and download (↓) of the active connection, in KB/s or MB/s (bytes, not bits)
 
 One C# file, compiled with the compiler that ships with Windows.
 

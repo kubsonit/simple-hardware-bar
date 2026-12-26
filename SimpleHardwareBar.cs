@@ -1,4 +1,4 @@
-// Simple Hardware Bar: CPU/GPU name, temperature and load plus RAM usage on the Windows 11 taskbar. Build with build.ps1.
+// Simple Hardware Bar: CPU/GPU name, temperature and load, RAM usage and network speed on the Windows 11 taskbar. Build with build.ps1.
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -6,6 +6,7 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -25,13 +26,14 @@ static class Program
             if (Sensors.ShortName("Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz") != "Core i7-9700K") return 1;
             if (Sensors.ShortName("AMD Ryzen 7 7800X3D 8-Core Processor") != "Ryzen 7 7800X3D") return 1;
             if (Sensors.ShortName("NVIDIA GeForce RTX 4080 SUPER") != "RTX 4080 SUPER") return 1;
+            if (Sensors.FormatRate(1023 * 1024) != "1023 KB/s" || Sensors.FormatRate(1.5 * 1024 * 1024) != 1.5.ToString("0.0") + " MB/s") return 1;
             using (var s = new Sensors())
             {
                 s.Read();
                 Thread.Sleep(1000);
                 s.Read();
-                File.WriteAllText(args[1], string.Format("CPU {0} {1} {2}\r\nGPU {3} {4} {5}\r\nRAM {6}\r\nCPU sensor: {7}\r\n",
-                    s.CpuName, s.CpuTemp, s.CpuLoad, s.GpuName, s.GpuTemp, s.GpuLoad, s.Ram, s.CpuTempStatus));
+                File.WriteAllText(args[1], string.Format("CPU {0} {1} {2}\r\nGPU {3} {4} {5}\r\nRAM {6} {7}\r\nNET up {8} down {9}\r\nCPU sensor: {10}\r\n",
+                    s.CpuName, s.CpuTemp, s.CpuLoad, s.GpuName, s.GpuTemp, s.GpuLoad, s.Ram, s.RamLoad, s.Upload, s.Download, s.CpuTempStatus));
             }
             return 0;
         }
@@ -58,11 +60,15 @@ static class Program
 sealed class Sensors : IDisposable
 {
     const string None = "–";
-    public string CpuName = "", GpuName = "", CpuTemp = None, CpuLoad = None, GpuTemp = None, GpuLoad = None, Ram = None, CpuTempStatus = "";
+    public string CpuName = "", GpuName = "", CpuTemp = None, CpuLoad = None, GpuTemp = None, GpuLoad = None, Ram = None, RamLoad = None, Upload = None, Download = None, CpuTempStatus = "";
 
     PerformanceCounter cpu;
     bool nvml;
     IntPtr gpu, pawn;
+    NetworkInterface net;
+    uint netIndex;
+    long sent, received;
+    readonly Stopwatch netClock = new Stopwatch();
 
     public Sensors()
     {
@@ -115,9 +121,53 @@ sealed class Sensors : IDisposable
         var m = new Native.MemoryStatus();
         m.Length = (uint)Marshal.SizeOf(m);
         const double GB = 1024.0 * 1024 * 1024;
-        Ram = Native.GlobalMemoryStatusEx(ref m)
-            ? string.Format(CultureInfo.CurrentCulture, "{0:0.0} / {1:0.0} GB  {2}%", (m.TotalPhys - m.AvailPhys) / GB, m.TotalPhys / GB, m.Load)
-            : None;
+        bool ok = Native.GlobalMemoryStatusEx(ref m);
+        Ram = ok ? string.Format(CultureInfo.CurrentCulture, "{0:0.0} / {1:0.0} GB", (m.TotalPhys - m.AvailPhys) / GB, m.TotalPhys / GB) : None;
+        RamLoad = ok ? m.Load + "%" : None;
+
+        ReadNet();
+    }
+
+    // Measures the connection Windows uses to reach the internet (Wi-Fi, cable or VPN).
+    void ReadNet()
+    {
+        Upload = Download = None;
+        try
+        {
+            uint index;
+            if (Native.GetBestInterface(0x08080808, out index) != 0) { net = null; return; } // route lookup only, nothing is sent
+            bool changed = net == null || index != netIndex;
+            if (changed) { net = FindInterface(index); netIndex = index; }
+            if (net == null) return;
+
+            var stats = net.GetIPStatistics();
+            double seconds = netClock.Elapsed.TotalSeconds;
+            long up = stats.BytesSent - sent, down = stats.BytesReceived - received;
+            sent = stats.BytesSent;
+            received = stats.BytesReceived;
+            netClock.Restart();
+            if (changed || seconds <= 0 || up < 0 || down < 0) return; // no earlier reading to compare with
+            Upload = FormatRate(up / seconds);
+            Download = FormatRate(down / seconds);
+        }
+        catch (NetworkInformationException) { net = null; }
+    }
+
+    static NetworkInterface FindInterface(uint index)
+    {
+        foreach (var n in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (!n.Supports(NetworkInterfaceComponent.IPv4)) continue;
+            var ip = n.GetIPProperties().GetIPv4Properties();
+            if (ip != null && ip.Index == index) return n;
+        }
+        return null;
+    }
+
+    public static string FormatRate(double bytesPerSecond)
+    {
+        double kb = Math.Round(bytesPerSecond / 1024);
+        return kb < 1024 ? kb + " KB/s" : (bytesPerSecond / 1024 / 1024).ToString("0.0", CultureInfo.CurrentCulture) + " MB/s";
     }
 
     // Intel SDM: IA32_TEMPERATURE_TARGET[23:16] = TjMax, IA32_PACKAGE_THERM_STATUS[22:16] = degrees below TjMax.
@@ -266,31 +316,41 @@ sealed class Bar : Form
 
         float k = Native.GetDpiForWindow(taskbar) / 96f;
         int height = bar.Bottom - bar.Top;
-        using (var font = new Font("Segoe UI", 12 * k, GraphicsUnit.Pixel))
+        using (var font = new Font("Segoe UI", 14 * k, GraphicsUnit.Pixel))
+        using (var bold = new Font("Segoe UI Semibold", 14 * k, GraphicsUnit.Pixel))
         using (var probe = new Bitmap(1, 1))
         using (var mg = Graphics.FromImage(probe))
         {
-            Func<string, int> w = s => (int)Math.Ceiling(mg.MeasureString(s, font, 9999, StringFormat.GenericTypographic).Width);
+            mg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            Func<string, Font, int> size = (s, f) => (int)Math.Ceiling(mg.MeasureString(s, f, 9999, StringFormat.GenericTypographic).Width);
+            Func<string, int> w = s => size(s, font), v = s => size(s, bold); // labels, values
             int gap = (int)(10 * k);
             // Sized for the longest texts so the readings do not jump around.
-            int label = w("GPU"), name = Math.Max(w(sensors.CpuName), w(sensors.GpuName)), temp = w("100°C"), load = w("100%");
-            int ram = Math.Max(w(sensors.Ram), w("188,8 / 188,8 GB  100%"));
-            int x1 = gap, xn = x1 + label + gap, x2 = xn + name + gap + temp, x3 = x2 + gap + load, x4 = x3 + 2 * gap;
-            int width = x4 + ram + gap;
+            int label = Math.Max(w("GPU"), Math.Max(w("RAM"), w("NET"))), name = Math.Max(w(sensors.CpuName), w(sensors.GpuName)), temp = v("100°C"), load = v("100%");
+            int arrow = w("↑") + gap / 2, rate = Math.Max(v("8888 KB/s"), v("888,8 MB/s"));
+            int third = Math.Max(v("188,8 / 188,8 GB") + gap + load, 2 * (arrow + rate) + gap);
+            int x1 = gap, xn = x1 + label + gap, x2 = xn + name + gap + temp, x3 = x2 + gap + load, x4 = x3 + 3 * gap, x5 = x4 + label + gap, x6 = x5 + third;
+            int width = x6 + gap;
 
             using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
             {
+                bool light = LightTaskbar();
                 using (var g = Graphics.FromImage(bmp))
-                using (var text = new SolidBrush(LightTaskbar() ? Color.Black : Color.White))
+                using (var strong = new SolidBrush(light ? Color.Black : Color.White))
+                using (var muted = new SolidBrush(light ? Color.FromArgb(80, 80, 80) : Color.FromArgb(185, 185, 185)))
                 {
                     g.Clear(Color.FromArgb(1, 0, 0, 0)); // almost transparent, but still catches the right mouse button
                     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                    float line = font.GetHeight(g), y1 = height / 2f - line, y2 = height / 2f;
-                    Action<string, float, float> left = (s, x, y) => g.DrawString(s, font, text, x, y, StringFormat.GenericTypographic);
-                    Action<string, float, float> right = (s, x, y) => left(s, x - w(s), y);
-                    left("CPU", x1, y1); left(sensors.CpuName, xn, y1); right(sensors.CpuTemp, x2, y1); right(sensors.CpuLoad, x3, y1);
-                    left("GPU", x1, y2); left(sensors.GpuName, xn, y2); right(sensors.GpuTemp, x2, y2); right(sensors.GpuLoad, x3, y2);
-                    left("RAM", x4, y1); left(sensors.Ram, x4, y2);
+                    float line = font.GetHeight(g), y1 = (float)Math.Round(height / 2f - line), y2 = (float)Math.Round(height / 2f);
+                    Action<string, float, float> text = (s, x, y) => g.DrawString(s, font, muted, x, y, StringFormat.GenericTypographic);
+                    Action<string, float, float> value = (s, x, y) => g.DrawString(s, bold, strong, x, y, StringFormat.GenericTypographic);
+                    Action<string, float, float> right = (s, x, y) => value(s, x - v(s), y);
+                    text("CPU", x1, y1); text(sensors.CpuName, xn, y1); right(sensors.CpuTemp, x2, y1); right(sensors.CpuLoad, x3, y1);
+                    text("GPU", x1, y2); text(sensors.GpuName, xn, y2); right(sensors.GpuTemp, x2, y2); right(sensors.GpuLoad, x3, y2);
+                    text("RAM", x4, y1); value(sensors.Ram, x5, y1); right(sensors.RamLoad, x6, y1);
+                    text("NET", x4, y2);
+                    text("↑", x5, y2); right(sensors.Upload, x5 + arrow + rate, y2);
+                    text("↓", x6 - rate - arrow, y2); right(sensors.Download, x6, y2);
                 }
                 Present(bmp, OnLeft() ? bar.Left : tray.Left - width, bar.Top);
             }
@@ -353,6 +413,7 @@ static class Native
 
     [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx(ref MemoryStatus m);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibrary(string path);
+    [DllImport("iphlpapi.dll")] public static extern int GetBestInterface(uint destination, out uint index);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
     [DllImport("user32.dll")] public static extern int GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
