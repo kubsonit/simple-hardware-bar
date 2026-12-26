@@ -41,6 +41,7 @@ PawnIO gives administrator programs low-level hardware access. Some anti-cheat s
 
 - **Click** the readings to open Task Manager.
 - **Hover** over them to see the highest CPU and GPU temperature since the program started. **Reset highest temperatures** in the right-click menu starts over.
+- **Click the camera** to take a screenshot of the full screen (the monitor with the taskbar), the last active window or a selected area. It is saved as PNG in Downloads and copied to the clipboard. Esc or the right button cancels a selection.
 - **Right-click** and open **Show** to choose what is visible.
 
 ## Colors

@@ -362,8 +362,8 @@ sealed class Bar : Form
     const string Settings = @"HKEY_CURRENT_USER\Software\SimpleHardwareBar";
     static readonly string[] Labels = { "CPU", "GPU", "RAM", "VRAM", "DISK", "NET" };
     static readonly string[] DefaultColors = { "Blue", "Green", "Violet", "Pink", "Yellow", "Teal" };
-    const int Cpu = 0, Gpu = 1, Ram = 2, Vram = 3, Disk = 4, Net = 5, Names = 6, Power = 7; // indexes into shown; the first six also into Labels
-    readonly bool[] shown = new bool[8];
+    const int Cpu = 0, Gpu = 1, Ram = 2, Vram = 3, Disk = 4, Net = 5, Names = 6, Power = 7, Camera = 8; // indexes into shown; the first six also into Labels
+    readonly bool[] shown = new bool[9];
     static readonly string[] LimitNames = { "CPU orange above", "CPU red above", "GPU orange above", "GPU red above" };
     static readonly string[] LimitKeys = { "CpuOrange", "CpuRed", "GpuOrange", "GpuRed" };
     readonly int[] limits = { 60, 80, 60, 80 };
@@ -375,7 +375,12 @@ sealed class Bar : Form
     static readonly int[] ColorValues = { 0xFFFFFF, 0xB0B0B0, 0xF87171, 0xFB923C, 0xFACC15, 0xA3E635, 0x4ADE80, 0x2DD4BF, 0x22D3EE, 0x60A5FA, 0xA78BFA, 0xF472B6 };
     readonly int[] labelColors = new int[Labels.Length]; // index into ColorNames
     readonly Graphics measure = Graphics.FromImage(new Bitmap(1, 1));
-    Font font, bold;
+    Font font, bold, icons;
+    readonly ContextMenuStrip shotMenu = new ContextMenuStrip { Renderer = new DarkRenderer() };
+    int cameraLeft = int.MaxValue; // x where the camera icon starts
+    bool overCamera;
+    DateTime shotTime; // when the last screenshot was taken; the icon shows a check mark for a moment
+    IntPtr lastWindow;
     float fontScale;
     string drawn; // what is on screen now; an unchanged reading is not drawn again
     readonly Sensors sensors;
@@ -419,7 +424,23 @@ sealed class Bar : Form
         };
         ContextMenuStrip.Items.Add("Exit", null, delegate { Quit = true; Close(); });
         timer.Tick += delegate { Tick(); };
-        MouseClick += (o, e) => { if (e.Button == MouseButtons.Left) OpenTaskManager(); };
+        MouseClick += (o, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            if (e.X < cameraLeft) { OpenTaskManager(); return; }
+            TrackWindow(); // clicking the bar does not activate it, so the user's window is still the active one
+            Native.SetForegroundWindow(Handle);
+            shotMenu.Show(this, new Point(cameraLeft, 0), ToolStripDropDownDirection.AboveRight);
+        };
+        MouseMove += (o, e) =>
+        {
+            overCamera = e.X >= cameraLeft;
+            Cursor = overCamera ? Cursors.Hand : Cursors.Default;
+            UpdateTip();
+        };
+        shotMenu.Items.Add("Full screen", null, delegate { TakeScreenshot(() => Screenshot.Capture(Screen.FromHandle(taskbar).Bounds)); });
+        shotMenu.Items.Add("Last active window", null, delegate { TakeScreenshot(() => Screenshot.CaptureWindow(lastWindow)); });
+        shotMenu.Items.Add("Select area", null, delegate { TakeScreenshot(Screenshot.CaptureSelection); });
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -456,8 +477,9 @@ sealed class Bar : Form
             timer.Dispose();
             tip.Dispose();
             alert.Dispose();
+            shotMenu.Dispose();
             measure.Dispose();
-            if (font != null) { font.Dispose(); bold.Dispose(); }
+            if (font != null) { font.Dispose(); bold.Dispose(); icons.Dispose(); }
         }
         base.Dispose(disposing);
     }
@@ -465,7 +487,8 @@ sealed class Bar : Form
     void Tick()
     {
         sensors.Read();
-        if (tip.GetToolTip(this) != sensors.Peaks) tip.SetToolTip(this, sensors.Peaks);
+        UpdateTip();
+        TrackWindow();
         // Both watches must see every reading, so do not short-circuit.
         bool cpuHot = cpuWatch.Update(sensors.CpuDegrees, limits[1]), gpuHot = gpuWatch.Update(sensors.GpuDegrees, limits[3]);
         if (alertsOn && (cpuHot || gpuHot)) Alert(cpuHot, gpuHot);
@@ -483,6 +506,70 @@ sealed class Bar : Form
         System.Media.SystemSounds.Exclamation.Play(); // Windows hides notifications during full-screen games
     }
 
+    // Windows moves the taskbar above its owned windows when a full-screen window closes.
+    void StayAboveTaskbar()
+    {
+        for (IntPtr w = Native.GetWindow(Handle, 3); w != IntPtr.Zero; w = Native.GetWindow(w, 3)) // 3 = the next window above
+        {
+            if (w != taskbar) continue;
+            Native.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x13); // topmost; keep size and position, do not activate
+            return;
+        }
+    }
+
+    void UpdateTip()
+    {
+        string text = overCamera ? "Take a screenshot" : sensors.Peaks;
+        if (tip.GetToolTip(this) != text) tip.SetToolTip(this, text);
+    }
+
+    static readonly int OwnId = Process.GetCurrentProcess().Id;
+
+    static bool IsOurs(IntPtr window)
+    {
+        int pid;
+        Native.GetWindowThreadProcessId(window, out pid);
+        return pid == OwnId;
+    }
+
+    // Remembers the active window, ignoring the desktop, the taskbar and this program.
+    void TrackWindow()
+    {
+        IntPtr w = Native.GetForegroundWindow();
+        var name = new StringBuilder(64);
+        Native.GetClassName(w, name, name.Capacity);
+        string[] shell = { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland" };
+        if (w != IntPtr.Zero && !IsOurs(w) && Array.IndexOf(shell, name.ToString()) < 0) lastWindow = w;
+    }
+
+    void TakeScreenshot(Func<Bitmap> capture)
+    {
+        tip.Hide(this);
+        if (lastWindow != IntPtr.Zero) Native.SetForegroundWindow(lastWindow);
+        var wait = new System.Windows.Forms.Timer { Interval = 300 }; // let the menu disappear first
+        wait.Tick += delegate
+        {
+            wait.Dispose();
+            try
+            {
+                using (var image = capture())
+                {
+                    if (image == null) return; // cancelled
+                    Screenshot.Save(image);
+                }
+                shotTime = DateTime.Now;
+                Render();
+            }
+            catch (Exception e)
+            {
+                alert.Text = "Screenshot failed";
+                alert.Visible = true;
+                alert.ShowBalloonTip(10000, "Screenshot failed", e.Message, ToolTipIcon.Warning);
+            }
+        };
+        wait.Start();
+    }
+
     static void OpenTaskManager()
     {
         try { Process.Start(Path.Combine(Environment.SystemDirectory, "taskmgr.exe")); }
@@ -495,7 +582,7 @@ sealed class Bar : Form
         var name = new StringBuilder(64);
         Native.GetClassName(w, name, name.Capacity);
         string c = name.ToString();
-        if (w == IntPtr.Zero || c == "Progman" || c == "WorkerW" || c == "Windows.UI.Core.CoreWindow" || c == "XamlExplorerHostIslandWindow") return false;
+        if (w == IntPtr.Zero || IsOurs(w) || c == "Progman" || c == "WorkerW" || c == "Windows.UI.Core.CoreWindow" || c == "XamlExplorerHostIslandWindow") return false;
         Native.Rect r;
         Native.GetWindowRect(w, out r);
         Rectangle screen = Screen.FromHandle(taskbar).Bounds;
@@ -505,6 +592,7 @@ sealed class Bar : Form
     // shortcut: main taskbar only; extend when a second monitor is needed.
     void Render()
     {
+        StayAboveTaskbar();
         Native.Rect bar, tray;
         IntPtr trayWnd = Native.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
         if (!Native.GetWindowRect(taskbar, out bar) || !Native.GetWindowRect(trayWnd, out tray)) return;
@@ -513,15 +601,16 @@ sealed class Bar : Form
         int height = bar.Bottom - bar.Top;
         if (k != fontScale)
         {
-            if (font != null) { font.Dispose(); bold.Dispose(); }
+            if (font != null) { font.Dispose(); bold.Dispose(); icons.Dispose(); }
             font = new Font("Segoe UI", 14 * k, GraphicsUnit.Pixel);
             bold = new Font("Segoe UI Semibold", 14 * k, GraphicsUnit.Pixel);
+            icons = new Font("Segoe Fluent Icons", 18 * k, GraphicsUnit.Pixel);
             fontScale = k;
         }
-        bool light = LightTaskbar(), onLeft = OnLeft();
+        bool light = LightTaskbar(), onLeft = OnLeft(), saved = DateTime.Now - shotTime < TimeSpan.FromSeconds(2);
         string now = string.Join("|", sensors.CpuName, sensors.CpuTemp, sensors.CpuLoad, sensors.GpuName, sensors.GpuTemp, sensors.GpuLoad, sensors.Ram, sensors.RamLoad, sensors.Vram, sensors.VramLoad,
             sensors.CpuPower, sensors.GpuPower, sensors.DiskUsed, sensors.DiskLoad, sensors.Upload, sensors.Download,
-            string.Join(",", labelColors), string.Join(",", shown), string.Join(",", limits), light, onLeft, k, bar.Left, bar.Top, height, tray.Left);
+            string.Join(",", labelColors), string.Join(",", shown), string.Join(",", limits), saved, light, onLeft, k, bar.Left, bar.Top, height, tray.Left);
         if (now == drawn) return;
 
         Func<string, Font, int> size = (s, f) => (int)Math.Ceiling(measure.MeasureString(s, f, 9999, StringFormat.GenericTypographic).Width);
@@ -609,6 +698,16 @@ sealed class Bar : Form
         pair(Disk, "used", sensors.DiskUsed, full(sensors.DiskPercent), "active", sensors.DiskLoad, Math.Max(v("888 / 888 GB"), v("8,88 / 8,88 TB")));
         pair(Net, "↑", sensors.Upload, strong, "↓", sensors.Download, Math.Max(v("8888 KB/s"), v("888,8 MB/s")));
 
+        cameraLeft = int.MaxValue;
+        if (shown[Camera])
+        {
+            nextGroup();
+            string glyph = saved ? "\uE73E" : "\uE722"; // check mark, camera
+            cameraLeft = pen - side;
+            put(glyph, icons, saved ? Shade(0x4ADE80, light) : strong, pen, (float)Math.Round((height - icons.GetHeight(measure)) / 2));
+            pen += size("\uE722", icons);
+        }
+
         int width = pen + gap;
         using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
         {
@@ -641,14 +740,14 @@ sealed class Bar : Form
         for (int i = 0; i < shown.Length; i++)
         {
             int item = i;
-            string key = "Show" + (i < Labels.Length ? Labels[i] : i == Names ? "Names" : "Power");
+            string key = "Show" + (i < Labels.Length ? Labels[i] : i == Names ? "Names" : i == Power ? "Power" : "Camera");
             shown[i] = !0.Equals(Registry.GetValue(Settings, key, 1));
             if (i == Labels.Length) menu.DropDownItems.Add(new ToolStripSeparator());
-            var entry = new ToolStripMenuItem(i < Labels.Length ? Labels[i] : i == Names ? "CPU and GPU names" : "CPU and GPU power (W)") { Checked = shown[i] };
+            var entry = new ToolStripMenuItem(i < Labels.Length ? Labels[i] : i == Names ? "CPU and GPU names" : i == Power ? "CPU and GPU power (W)" : "Screenshot button") { Checked = shown[i] };
             entry.Click += delegate
             {
                 // Something has to stay visible, otherwise there is nothing left to right-click.
-                if (item < Labels.Length && shown[item] && Array.FindAll(shown, x => x).Length - (shown[Names] ? 1 : 0) - (shown[Power] ? 1 : 0) == 1) return;
+                if (item < Labels.Length && shown[item] && Array.FindAll(Labels, x => shown[Array.IndexOf(Labels, x)]).Length == 1) return;
                 shown[item] = entry.Checked = !shown[item];
                 Registry.SetValue(Settings, key, shown[item] ? 1 : 0);
                 Render();
@@ -768,6 +867,130 @@ sealed class Bar : Form
     }
 }
 
+static class Screenshot
+{
+    public static Bitmap Capture(Rectangle area)
+    {
+        var image = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppRgb);
+        try
+        {
+            using (var g = Graphics.FromImage(image)) g.CopyFromScreen(area.Location, Point.Empty, area.Size);
+            return image;
+        }
+        catch { image.Dispose(); throw; }
+    }
+
+    public static Bitmap CaptureWindow(IntPtr window)
+    {
+        Native.Rect r;
+        // The frame Windows draws; GetWindowRect would add the invisible resize borders.
+        if (Native.IsIconic(window) || Native.DwmGetWindowAttribute(window, 9, out r, Marshal.SizeOf(typeof(Native.Rect))) != 0)
+            throw new InvalidOperationException("There is no active window to capture.");
+        var area = Rectangle.Intersect(Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom), SystemInformation.VirtualScreen);
+        if (area.IsEmpty) throw new InvalidOperationException("The window is outside the screen.");
+        return Capture(area);
+    }
+
+    public static Bitmap CaptureSelection()
+    {
+        using (var screen = Capture(SystemInformation.VirtualScreen))
+        using (var picker = new AreaPicker(screen))
+            return picker.ShowDialog() == DialogResult.OK ? screen.Clone(picker.Area, screen.PixelFormat) : null;
+    }
+
+    public static void Save(Bitmap image)
+    {
+        string folder;
+        Marshal.ThrowExceptionForHR(Native.SHGetKnownFolderPath(new Guid("374DE290-123F-4565-9164-39C4925E467B"), 0, IntPtr.Zero, out folder)); // Downloads
+        string name = Path.Combine(folder, "Screenshot " + DateTime.Now.ToString("yyyy-MM-dd HH.mm.ss", CultureInfo.InvariantCulture)), path = name + ".png";
+        for (int i = 2; File.Exists(path); i++) path = name + " (" + i + ").png";
+        image.Save(path, ImageFormat.Png);
+        Clipboard.SetDataObject(new DataObject(DataFormats.Bitmap, image), true, 10, 100); // retries while another program holds the clipboard
+    }
+}
+
+// Covers the screen with a dimmed picture of it; drag to choose an area, Esc or the right button cancels.
+sealed class AreaPicker : Form
+{
+    public Rectangle Area;
+    readonly Bitmap screen, dimmed;
+    Point start;
+    bool dragging;
+
+    public AreaPicker(Bitmap screen)
+    {
+        this.screen = screen;
+        dimmed = new Bitmap(screen.Width, screen.Height, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(dimmed))
+        using (var shade = new SolidBrush(Color.FromArgb(120, 0, 0, 0)))
+        {
+            g.DrawImageUnscaled(screen, 0, 0);
+            g.FillRectangle(shade, 0, 0, screen.Width, screen.Height);
+        }
+        AutoScaleMode = AutoScaleMode.None;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        Bounds = SystemInformation.VirtualScreen;
+        ShowInTaskbar = false;
+        TopMost = true;
+        DoubleBuffered = true;
+        KeyPreview = true;
+        Cursor = Cursors.Cross;
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        Activate();
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.KeyCode == Keys.Escape) DialogResult = DialogResult.Cancel;
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Right) DialogResult = DialogResult.Cancel;
+        if (e.Button != MouseButtons.Left) return;
+        start = e.Location;
+        dragging = true;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        if (!dragging) return;
+        var old = Area;
+        Area = Rectangle.Intersect(ClientRectangle, Rectangle.FromLTRB(Math.Min(start.X, e.X), Math.Min(start.Y, e.Y), Math.Max(start.X, e.X), Math.Max(start.Y, e.Y)));
+        var changed = old.IsEmpty ? Area : Rectangle.Union(old, Area);
+        changed.Inflate(3, 3);
+        Invalidate(changed);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left || !dragging) return;
+        dragging = false;
+        if (Area.Width > 2 && Area.Height > 2) DialogResult = DialogResult.OK;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.DrawImage(dimmed, e.ClipRectangle, e.ClipRectangle, GraphicsUnit.Pixel);
+        if (Area.Width < 1 || Area.Height < 1) return;
+        e.Graphics.DrawImage(screen, Area, Area, GraphicsUnit.Pixel);
+        using (var pen = new Pen(Color.White)) e.Graphics.DrawRectangle(pen, Area.X - 1, Area.Y - 1, Area.Width + 1, Area.Height + 1);
+    }
+
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) dimmed.Dispose();
+        base.Dispose(disposing);
+    }
+}
+
 sealed class DarkRenderer : ToolStripProfessionalRenderer
 {
     public DarkRenderer() : base(new DarkColors()) { RoundedEdges = false; }
@@ -827,6 +1050,12 @@ static class Native
     [DllImport("user32.dll")] public static extern int GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, int relation);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, int flags);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attribute, out Rect value, int size);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid id, uint flags, IntPtr token, out string path);
     [DllImport("user32.dll")] public static extern IntPtr SetWindowLongPtr(IntPtr h, int index, IntPtr value);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
