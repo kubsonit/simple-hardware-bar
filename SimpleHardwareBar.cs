@@ -27,6 +27,7 @@ static class Program
             if (Sensors.ShortName("AMD Ryzen 7 7800X3D 8-Core Processor") != "Ryzen 7 7800X3D") return 1;
             if (Sensors.ShortName("NVIDIA GeForce RTX 4080 SUPER") != "RTX 4080 SUPER") return 1;
             if (Sensors.FormatRate(1023 * 1024) != "1023 KB/s" || Sensors.FormatRate(1.5 * 1024 * 1024) != 1.5.ToString("0.0") + " MB/s") return 1;
+            if (Bar.TempLevel(60) != 0 || Bar.TempLevel(61) != 1 || Bar.TempLevel(80) != 1 || Bar.TempLevel(81) != 2) return 1;
             using (var s = new Sensors())
             {
                 s.Read();
@@ -61,6 +62,8 @@ sealed class Sensors : IDisposable
 {
     const string None = "–";
     public string CpuName = "", GpuName = "", CpuTemp = None, CpuLoad = None, GpuTemp = None, GpuLoad = None, Ram = None, RamLoad = None, Upload = None, Download = None, CpuTempStatus = "";
+
+    public int CpuDegrees, GpuDegrees; // 0 when unknown
 
     PerformanceCounter cpu;
     bool nvml;
@@ -114,7 +117,8 @@ sealed class Sensors : IDisposable
         catch (Exception) { CpuLoad = None; }
 
         ulong target, status;
-        CpuTemp = ReadMsr(0x1A2, out target) && ReadMsr(0x1B1, out status) ? DecodeCpuTemp(target, status) + "°C" : None;
+        CpuDegrees = ReadMsr(0x1A2, out target) && ReadMsr(0x1B1, out status) ? DecodeCpuTemp(target, status) : 0;
+        CpuTemp = CpuDegrees > 0 ? CpuDegrees + "°C" : None;
 
         ReadGpu();
 
@@ -188,6 +192,7 @@ sealed class Sensors : IDisposable
     void ReadGpu()
     {
         GpuTemp = GpuLoad = None;
+        GpuDegrees = 0;
         try
         {
             if (!nvml)
@@ -202,7 +207,7 @@ sealed class Sensors : IDisposable
             Native.Utilization u;
             bool okT = Native.nvmlDeviceGetTemperature(gpu, 0, out t) == 0;
             bool okU = Native.nvmlDeviceGetUtilizationRates(gpu, out u) == 0;
-            if (okT) GpuTemp = t + "°C";
+            if (okT) { GpuDegrees = (int)t; GpuTemp = t + "°C"; }
             if (okU) GpuLoad = u.Gpu + "%";
             if (!okT && !okU) CloseNvml(); // e.g. after a driver update; the next reading reconnects
         }
@@ -228,6 +233,15 @@ sealed class Bar : Form
 {
     public static bool Quit;
     const string Settings = @"HKEY_CURRENT_USER\Software\SimpleHardwareBar";
+    static readonly string[] Labels = { "CPU", "GPU", "RAM", "NET" };
+    static readonly string[] DefaultColors = { "Blue", "Green", "Violet", "Teal" };
+    static readonly string[] ColorNames = { "White", "Gray", "Red", "Orange", "Yellow", "Lime", "Green", "Teal", "Cyan", "Blue", "Violet", "Pink" };
+    static readonly int[] ColorValues = { 0xFFFFFF, 0xB0B0B0, 0xF87171, 0xFB923C, 0xFACC15, 0xA3E635, 0x4ADE80, 0x2DD4BF, 0x22D3EE, 0x60A5FA, 0xA78BFA, 0xF472B6 };
+    readonly int[] labelColors = new int[4]; // index into ColorNames
+    readonly Graphics measure = Graphics.FromImage(new Bitmap(1, 1));
+    Font font, bold;
+    float fontScale;
+    string drawn; // what is on screen now; an unchanged reading is not drawn again
     readonly Sensors sensors;
     readonly IntPtr taskbar = Native.FindWindow("Shell_TrayWnd", null);
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
@@ -238,12 +252,16 @@ sealed class Bar : Form
         Text = "Simple Hardware Bar";
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
-        ContextMenuStrip = new ContextMenuStrip();
+        measure.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        ContextMenuStrip = new ContextMenuStrip { Renderer = new DarkRenderer() };
+        ContextMenuStrip.Items.Add(ColorMenu());
+        ContextMenuStrip.Items.Add(new ToolStripSeparator());
         var left = new ToolStripMenuItem("Far left", null, delegate { SetPosition("Left"); });
         var right = new ToolStripMenuItem("Next to the tray icons", null, delegate { SetPosition("Right"); });
         ContextMenuStrip.Items.AddRange(new ToolStripItem[] { left, right, new ToolStripSeparator() });
         ContextMenuStrip.Opening += delegate
         {
+            Native.SetForegroundWindow(Handle); // otherwise clicking elsewhere does not close the menu
             left.Enabled = CenteredTaskbar();
             left.ToolTipText = left.Enabled ? null : "Available when the taskbar icons are centered";
             left.Checked = OnLeft();
@@ -282,7 +300,12 @@ sealed class Bar : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) timer.Dispose();
+        if (disposing)
+        {
+            timer.Dispose();
+            measure.Dispose();
+            if (font != null) { font.Dispose(); bold.Dispose(); }
+        }
         base.Dispose(disposing);
     }
 
@@ -316,45 +339,96 @@ sealed class Bar : Form
 
         float k = Native.GetDpiForWindow(taskbar) / 96f;
         int height = bar.Bottom - bar.Top;
-        using (var font = new Font("Segoe UI", 14 * k, GraphicsUnit.Pixel))
-        using (var bold = new Font("Segoe UI Semibold", 14 * k, GraphicsUnit.Pixel))
-        using (var probe = new Bitmap(1, 1))
-        using (var mg = Graphics.FromImage(probe))
+        if (k != fontScale)
         {
-            mg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            Func<string, Font, int> size = (s, f) => (int)Math.Ceiling(mg.MeasureString(s, f, 9999, StringFormat.GenericTypographic).Width);
-            Func<string, int> w = s => size(s, font), v = s => size(s, bold); // labels, values
-            int gap = (int)(10 * k);
-            // Sized for the longest texts so the readings do not jump around.
-            int label = Math.Max(w("GPU"), Math.Max(w("RAM"), w("NET"))), name = Math.Max(w(sensors.CpuName), w(sensors.GpuName)), temp = v("100°C"), load = v("100%");
-            int arrow = w("↑") + gap / 2, rate = Math.Max(v("8888 KB/s"), v("888,8 MB/s"));
-            int third = Math.Max(v("188,8 / 188,8 GB") + gap + load, 2 * (arrow + rate) + gap);
-            int x1 = gap, xn = x1 + label + gap, x2 = xn + name + gap + temp, x3 = x2 + gap + load, x4 = x3 + 3 * gap, x5 = x4 + label + gap, x6 = x5 + third;
-            int width = x6 + gap;
-
-            using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
-            {
-                bool light = LightTaskbar();
-                using (var g = Graphics.FromImage(bmp))
-                using (var strong = new SolidBrush(light ? Color.Black : Color.White))
-                using (var muted = new SolidBrush(light ? Color.FromArgb(80, 80, 80) : Color.FromArgb(185, 185, 185)))
-                {
-                    g.Clear(Color.FromArgb(1, 0, 0, 0)); // almost transparent, but still catches the right mouse button
-                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                    float line = font.GetHeight(g), y1 = (float)Math.Round(height / 2f - line), y2 = (float)Math.Round(height / 2f);
-                    Action<string, float, float> text = (s, x, y) => g.DrawString(s, font, muted, x, y, StringFormat.GenericTypographic);
-                    Action<string, float, float> value = (s, x, y) => g.DrawString(s, bold, strong, x, y, StringFormat.GenericTypographic);
-                    Action<string, float, float> right = (s, x, y) => value(s, x - v(s), y);
-                    text("CPU", x1, y1); text(sensors.CpuName, xn, y1); right(sensors.CpuTemp, x2, y1); right(sensors.CpuLoad, x3, y1);
-                    text("GPU", x1, y2); text(sensors.GpuName, xn, y2); right(sensors.GpuTemp, x2, y2); right(sensors.GpuLoad, x3, y2);
-                    text("RAM", x4, y1); value(sensors.Ram, x5, y1); right(sensors.RamLoad, x6, y1);
-                    text("NET", x4, y2);
-                    text("↑", x5, y2); right(sensors.Upload, x5 + arrow + rate, y2);
-                    text("↓", x6 - rate - arrow, y2); right(sensors.Download, x6, y2);
-                }
-                Present(bmp, OnLeft() ? bar.Left : tray.Left - width, bar.Top);
-            }
+            if (font != null) { font.Dispose(); bold.Dispose(); }
+            font = new Font("Segoe UI", 14 * k, GraphicsUnit.Pixel);
+            bold = new Font("Segoe UI Semibold", 14 * k, GraphicsUnit.Pixel);
+            fontScale = k;
         }
+        bool light = LightTaskbar(), onLeft = OnLeft();
+        string now = string.Join("|", sensors.CpuName, sensors.CpuTemp, sensors.CpuLoad, sensors.GpuName, sensors.GpuTemp, sensors.GpuLoad, sensors.Ram, sensors.RamLoad,
+            sensors.Upload, sensors.Download, string.Join(",", labelColors), light, onLeft, k, bar.Left, bar.Top, height, tray.Left);
+        if (now == drawn) return;
+
+        Func<string, Font, int> size = (s, f) => (int)Math.Ceiling(measure.MeasureString(s, f, 9999, StringFormat.GenericTypographic).Width);
+        Func<string, int> w = s => size(s, font), v = s => size(s, bold); // plain text, labels and values
+        int gap = (int)(10 * k);
+        // Sized for the longest texts so the readings do not jump around.
+        int label = Math.Max(v("GPU"), Math.Max(v("RAM"), v("NET"))), name = Math.Max(w(sensors.CpuName), w(sensors.GpuName)), temp = v("100°C"), load = v("100%");
+        int arrow = w("↑") + gap / 2, rate = Math.Max(v("8888 KB/s"), v("888,8 MB/s"));
+        int third = Math.Max(v("188,8 / 188,8 GB") + gap + load, 2 * (arrow + rate) + gap);
+        int x1 = gap, xn = x1 + label + gap, x2 = xn + name + gap + temp, x3 = x2 + gap + load, xs = x3 + 3 * gap / 2, x4 = xs + 3 * gap / 2, x5 = x4 + label + gap, x6 = x5 + third;
+        int width = x6 + gap;
+
+        using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
+        {
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.FromArgb(1, 0, 0, 0)); // almost transparent, but still catches the right mouse button
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                Color strong = light ? Color.Black : Color.White, muted = light ? Color.FromArgb(80, 80, 80) : Color.FromArgb(185, 185, 185);
+                float line = font.GetHeight(g), y1 = (float)Math.Round(height / 2f - line), y2 = (float)Math.Round(height / 2f);
+                Action<string, Font, Color, float, float> draw = (s, f, c, x, y) =>
+                {
+                    using (var brush = new SolidBrush(c)) g.DrawString(s, f, brush, x, y, StringFormat.GenericTypographic);
+                };
+                Action<int, float, float> title = (i, x, y) => draw(Labels[i], bold, Shade(ColorValues[labelColors[i]], light), x, y);
+                Action<string, Color, float, float> right = (s, c, x, y) => draw(s, bold, c, x - v(s), y);
+                Func<int, Color> heat = degrees => TempLevel(degrees) == 0 ? strong : Shade(TempLevel(degrees) == 1 ? 0xFF9F2E : 0xFF5252, light);
+
+                title(0, x1, y1); draw(sensors.CpuName, font, muted, xn, y1); right(sensors.CpuTemp, heat(sensors.CpuDegrees), x2, y1); right(sensors.CpuLoad, strong, x3, y1);
+                title(1, x1, y2); draw(sensors.GpuName, font, muted, xn, y2); right(sensors.GpuTemp, heat(sensors.GpuDegrees), x2, y2); right(sensors.GpuLoad, strong, x3, y2);
+                using (var pen = new Pen(Color.FromArgb(70, strong), Math.Max(1, (int)k))) g.DrawLine(pen, xs, y1 + 4 * k, xs, y2 + line - 4 * k);
+                title(2, x4, y1); draw(sensors.Ram, bold, strong, x5, y1); right(sensors.RamLoad, strong, x6, y1);
+                title(3, x4, y2);
+                draw("↑", font, muted, x5, y2); right(sensors.Upload, strong, x5 + arrow + rate, y2);
+                draw("↓", font, muted, x6 - rate - arrow, y2); right(sensors.Download, strong, x6, y2);
+            }
+            Present(bmp, onLeft ? bar.Left : tray.Left - width, bar.Top);
+        }
+        drawn = now;
+    }
+
+    // 0 = normal, 1 = above 60 degrees (orange), 2 = above 80 degrees (red)
+    public static int TempLevel(int degrees) { return degrees > 80 ? 2 : degrees > 60 ? 1 : 0; }
+
+    // The colors are chosen for a dark taskbar, so a light one gets a darker shade.
+    static Color Shade(int rgb, bool light)
+    {
+        double f = light ? 0.55 : 1;
+        return Color.FromArgb((int)((rgb >> 16 & 255) * f), (int)((rgb >> 8 & 255) * f), (int)((rgb & 255) * f));
+    }
+
+    ToolStripMenuItem ColorMenu()
+    {
+        var menu = new ToolStripMenuItem("Label colors");
+        for (int i = 0; i < Labels.Length; i++)
+        {
+            int label = i;
+            int saved = Array.IndexOf(ColorNames, Registry.GetValue(Settings, Labels[i] + "Color", null) as string);
+            labelColors[i] = saved >= 0 ? saved : Array.IndexOf(ColorNames, DefaultColors[i]);
+            var sub = new ToolStripMenuItem(Labels[i]);
+            for (int j = 0; j < ColorNames.Length; j++)
+            {
+                int color = j;
+                var swatch = new Bitmap(16, 16);
+                using (var g = Graphics.FromImage(swatch))
+                using (var brush = new SolidBrush(Shade(ColorValues[j], false))) g.FillRectangle(brush, 2, 2, 12, 12);
+                sub.DropDownItems.Add(new ToolStripMenuItem(ColorNames[j], swatch, delegate
+                {
+                    labelColors[label] = color;
+                    Registry.SetValue(Settings, Labels[label] + "Color", ColorNames[color]);
+                    Render();
+                }));
+            }
+            sub.DropDownOpening += delegate
+            {
+                for (int j = 0; j < ColorNames.Length; j++) ((ToolStripMenuItem)sub.DropDownItems[j]).Checked = j == labelColors[label];
+            };
+            menu.DropDownItems.Add(sub);
+        }
+        return menu;
     }
 
     void SetPosition(string value)
@@ -400,6 +474,46 @@ sealed class Bar : Form
     }
 }
 
+sealed class DarkRenderer : ToolStripProfessionalRenderer
+{
+    public DarkRenderer() : base(new DarkColors()) { RoundedEdges = false; }
+
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        // The base class ignores TextColor for disabled items, so draw the text here.
+        TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, e.Item.Enabled ? Color.White : Color.Gray, e.TextFormat);
+    }
+
+    protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+    {
+        e.ArrowColor = Color.White;
+        base.OnRenderArrow(e);
+    }
+
+    protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+    {
+        var box = e.ImageRectangle;
+        box.Inflate(2, 2);
+        if (e.Item.Image != null) { using (var pen = new Pen(Color.White, 2)) e.Graphics.DrawRectangle(pen, box); }
+        else TextRenderer.DrawText(e.Graphics, "✓", e.Item.Font, box, Color.White);
+    }
+
+    sealed class DarkColors : ProfessionalColorTable
+    {
+        static readonly Color Back = Color.FromArgb(44, 44, 44), Hover = Color.FromArgb(70, 70, 70);
+        public override Color ToolStripDropDownBackground { get { return Back; } }
+        public override Color ImageMarginGradientBegin { get { return Back; } }
+        public override Color ImageMarginGradientMiddle { get { return Back; } }
+        public override Color ImageMarginGradientEnd { get { return Back; } }
+        public override Color MenuBorder { get { return Hover; } }
+        public override Color MenuItemBorder { get { return Hover; } }
+        public override Color MenuItemSelected { get { return Hover; } }
+        public override Color MenuItemSelectedGradientBegin { get { return Hover; } }
+        public override Color MenuItemSelectedGradientEnd { get { return Hover; } }
+        public override Color SeparatorDark { get { return Hover; } }
+    }
+}
+
 static class Native
 {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
@@ -417,6 +531,7 @@ static class Native
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
     [DllImport("user32.dll")] public static extern int GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr SetWindowLongPtr(IntPtr h, int index, IntPtr value);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);

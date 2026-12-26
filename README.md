@@ -35,6 +35,12 @@ The installer:
 
 PawnIO gives administrator programs low-level hardware access. Some anti-cheat systems may object to such drivers.
 
+## Colors
+
+A CPU or GPU temperature turns orange above 60°C and red above 80°C.
+
+Right-click the readings and open **Label colors** to pick one of 12 colors for each label (CPU, GPU, RAM, NET).
+
 ## Position
 
 Right-click the readings to choose:
