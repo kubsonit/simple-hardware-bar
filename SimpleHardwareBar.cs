@@ -29,6 +29,7 @@ static class Program
             if (Sensors.ShortName("NVIDIA GeForce RTX 4080 SUPER") != "RTX 4080 SUPER") return 1;
             if (Sensors.FormatRate(1023 * 1024) != "1023 KB/s" || Sensors.FormatRate(1.5 * 1024 * 1024) != 1.5.ToString("0.0") + " MB/s") return 1;
             if (Bar.TempLevel(60) != 0 || Bar.TempLevel(61) != 1 || Bar.TempLevel(80) != 1 || Bar.TempLevel(81) != 2) return 1;
+            if (Sensors.FormatDisk(1.21e12, 2.0003e12) != 1.21.ToString("0.00") + " / 2 TB" || Sensors.FormatDisk(3e11, 5.12e11) != "300 / 512 GB") return 1;
             if (Sensors.Watts(0xFFFFC000, 0x4000, 14ul << 8, 1) != 2) return 1; // the energy counter wraps around
             using (var s = new Sensors())
             {
@@ -41,7 +42,7 @@ static class Program
                     "GPU " + s.GpuName + " " + s.GpuTemp + " " + s.GpuLoad + " " + s.GpuPower,
                     "RAM " + s.Ram + " " + s.RamLoad,
                     "VRAM " + s.Vram + " " + s.VramLoad,
-                    "DISK free " + s.DiskFree + " active " + s.DiskLoad,
+                    "DISK used " + s.DiskUsed + " active " + s.DiskLoad,
                     "NET up " + s.Upload + " down " + s.Download,
                     "CPU sensor: " + s.CpuTempStatus,
                 });
@@ -71,7 +72,7 @@ static class Program
 sealed class Sensors : IDisposable
 {
     const string None = "–";
-    public string CpuName = "", GpuName = "", CpuTemp = None, CpuLoad = None, GpuTemp = None, GpuLoad = None, Ram = None, RamLoad = None, Vram = None, VramLoad = None, CpuPower = None, GpuPower = None, DiskFree = None, DiskLoad = None, Upload = None, Download = None, CpuTempStatus = "";
+    public string CpuName = "", GpuName = "", CpuTemp = None, CpuLoad = None, GpuTemp = None, GpuLoad = None, Ram = None, RamLoad = None, Vram = None, VramLoad = None, CpuPower = None, GpuPower = None, DiskUsed = None, DiskLoad = None, Upload = None, Download = None, CpuTempStatus = "";
 
     public int CpuDegrees, GpuDegrees; // 0 when unknown
     public string Peaks = "";
@@ -235,10 +236,18 @@ sealed class Sensors : IDisposable
         UpdatePeaks();
     }
 
+    // Decimal units, as printed on the drive: a 2 TB disk shows as 2 TB.
+    public static string FormatDisk(double used, double total)
+    {
+        return total >= 1e12
+            ? string.Format(CultureInfo.CurrentCulture, "{0:0.00} / {1:0.##} TB", used / 1e12, total / 1e12)
+            : string.Format(CultureInfo.CurrentCulture, "{0:0} / {1:0} GB", used / 1e9, total / 1e9);
+    }
+
     void ReadDisk()
     {
-        try { DiskFree = Math.Round(drive.AvailableFreeSpace / 1024.0 / 1024 / 1024) + " GB"; }
-        catch (IOException) { DiskFree = None; }
+        try { DiskUsed = FormatDisk(drive.TotalSize - drive.TotalFreeSpace, drive.TotalSize); }
+        catch (IOException) { DiskUsed = None; }
         try { DiskLoad = disk == null ? None : Math.Round(Math.Max(0, 100 - disk.NextValue())) + "%"; }
         catch (Exception) { DiskLoad = None; }
     }
@@ -435,7 +444,7 @@ sealed class Bar : Form
         }
         bool light = LightTaskbar(), onLeft = OnLeft();
         string now = string.Join("|", sensors.CpuName, sensors.CpuTemp, sensors.CpuLoad, sensors.GpuName, sensors.GpuTemp, sensors.GpuLoad, sensors.Ram, sensors.RamLoad, sensors.Vram, sensors.VramLoad,
-            sensors.CpuPower, sensors.GpuPower, sensors.DiskFree, sensors.DiskLoad, sensors.Upload, sensors.Download,
+            sensors.CpuPower, sensors.GpuPower, sensors.DiskUsed, sensors.DiskLoad, sensors.Upload, sensors.Download,
             string.Join(",", labelColors), string.Join(",", shown), light, onLeft, k, bar.Left, bar.Top, height, tray.Left);
         if (now == drawn) return;
 
@@ -516,7 +525,7 @@ sealed class Bar : Form
             right(value1, strong, pen, top);
             right(value2, strong, pen, bottom);
         };
-        pair(Disk, "free", sensors.DiskFree, "active", sensors.DiskLoad, Math.Max(v("8888 GB"), v(sensors.DiskFree)));
+        pair(Disk, "used", sensors.DiskUsed, "active", sensors.DiskLoad, Math.Max(v("888 / 888 GB"), v("8,88 / 8,88 TB")));
         pair(Net, "↑", sensors.Upload, "↓", sensors.Download, Math.Max(v("8888 KB/s"), v("888,8 MB/s")));
 
         int width = pen + gap;

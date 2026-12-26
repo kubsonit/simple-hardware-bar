@@ -6,7 +6,7 @@ A tiny Windows 11 program that shows live hardware readings on the taskbar:
 - **GPU**: name, temperature, load, power in watts
 - **RAM**: used / total in GB and percent
 - **VRAM**: used / total graphics card memory in GB and percent
-- **DISK**: free space and activity of the system disk
+- **DISK**: used / total space and activity of the system disk (decimal units, so a 2 TB disk shows as 2 TB)
 - **NET**: upload (↑) and download (↓) of the active connection, in KB/s or MB/s (bytes, not bits)
 
 One C# file, compiled with the compiler that ships with Windows.
