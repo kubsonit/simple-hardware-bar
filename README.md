@@ -45,9 +45,15 @@ PawnIO gives administrator programs low-level hardware access. Some anti-cheat s
 
 ## Colors
 
-A CPU or GPU temperature turns orange above 60°C and red above 80°C.
+A CPU or GPU temperature turns orange above 60°C and red above 80°C. Change the limits in the right-click menu under **Temperature limits**.
+
+RAM, VRAM and disk usage turn orange above 90% and red above 95%.
 
 Right-click the readings and open **Label colors** to pick one of 12 colors for each label (CPU, GPU, RAM, VRAM, DISK, NET).
+
+## Overheating alert
+
+When a temperature stays above its red limit for 30 seconds, you get one Windows notification and a sound. The next one comes only after it has cooled down by 5°C below the limit. Turn it off with **Overheating alert** in the right-click menu.
 
 ## Position
 

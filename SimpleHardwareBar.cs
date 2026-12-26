@@ -8,12 +8,15 @@ using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
 using System.Net.NetworkInformation;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+
+[assembly: AssemblyTitle("Simple Hardware Bar")] // the name Windows shows on notifications
 
 static class Program
 {
@@ -28,7 +31,8 @@ static class Program
             if (Sensors.ShortName("AMD Ryzen 7 7800X3D 8-Core Processor") != "Ryzen 7 7800X3D") return 1;
             if (Sensors.ShortName("NVIDIA GeForce RTX 4080 SUPER") != "RTX 4080 SUPER") return 1;
             if (Sensors.FormatRate(1023 * 1024) != "1023 KB/s" || Sensors.FormatRate(1.5 * 1024 * 1024) != 1.5.ToString("0.0") + " MB/s") return 1;
-            if (Bar.TempLevel(60) != 0 || Bar.TempLevel(61) != 1 || Bar.TempLevel(80) != 1 || Bar.TempLevel(81) != 2) return 1;
+            if (Bar.Level(60, 60, 80) != 0 || Bar.Level(61, 60, 80) != 1 || Bar.Level(80, 60, 80) != 1 || Bar.Level(81, 60, 80) != 2) return 1;
+            if (!OverheatWatch.SelfCheck()) return 1;
             if (Sensors.FormatDisk(1.21e12, 2.0003e12) != 1.21.ToString("0.00") + " / 2 TB" || Sensors.FormatDisk(3e11, 5.12e11) != "300 / 512 GB") return 1;
             if (Sensors.Watts(0xFFFFC000, 0x4000, 14ul << 8, 1) != 2) return 1; // the energy counter wraps around
             using (var s = new Sensors())
@@ -74,7 +78,7 @@ sealed class Sensors : IDisposable
     const string None = "–";
     public string CpuName = "", GpuName = "", CpuTemp = None, CpuLoad = None, GpuTemp = None, GpuLoad = None, Ram = None, RamLoad = None, Vram = None, VramLoad = None, CpuPower = None, GpuPower = None, DiskUsed = None, DiskLoad = None, Upload = None, Download = None, CpuTempStatus = "";
 
-    public int CpuDegrees, GpuDegrees; // 0 when unknown
+    public int CpuDegrees, GpuDegrees, RamPercent, VramPercent, DiskPercent; // 0 when unknown
     public string Peaks = "";
 
     int cpuPeak, gpuPeak;
@@ -156,6 +160,7 @@ sealed class Sensors : IDisposable
         m.Length = (uint)Marshal.SizeOf(m);
         bool ok = Native.GlobalMemoryStatusEx(ref m);
         Ram = ok ? FormatMemory(m.TotalPhys - m.AvailPhys, m.TotalPhys) : None;
+        RamPercent = ok ? (int)m.Load : 0;
         RamLoad = ok ? m.Load + "%" : None;
 
         ReadNet();
@@ -246,8 +251,13 @@ sealed class Sensors : IDisposable
 
     void ReadDisk()
     {
-        try { DiskUsed = FormatDisk(drive.TotalSize - drive.TotalFreeSpace, drive.TotalSize); }
-        catch (IOException) { DiskUsed = None; }
+        try
+        {
+            double total = drive.TotalSize, used = total - drive.TotalFreeSpace;
+            DiskUsed = FormatDisk(used, total);
+            DiskPercent = (int)Math.Round(100 * used / total);
+        }
+        catch (IOException) { DiskUsed = None; DiskPercent = 0; }
         try { DiskLoad = disk == null ? None : Math.Round(Math.Max(0, 100 - disk.NextValue())) + "%"; }
         catch (Exception) { DiskLoad = None; }
     }
@@ -264,7 +274,7 @@ sealed class Sensors : IDisposable
     void ReadGpu()
     {
         GpuTemp = GpuLoad = GpuPower = Vram = VramLoad = None;
-        GpuDegrees = 0;
+        GpuDegrees = VramPercent = 0;
         try
         {
             if (!nvml)
@@ -288,7 +298,8 @@ sealed class Sensors : IDisposable
             if (Native.nvmlDeviceGetMemoryInfo_v2(gpu, ref mem) == 0 && mem.Total > 0)
             {
                 Vram = FormatMemory(mem.Used, mem.Total);
-                VramLoad = Math.Round(100.0 * mem.Used / mem.Total) + "%";
+                VramPercent = (int)Math.Round(100.0 * mem.Used / mem.Total);
+                VramLoad = VramPercent + "%";
             }
             if (!okT && !okU) CloseNvml(); // e.g. after a driver update; the next reading reconnects
         }
@@ -311,6 +322,40 @@ sealed class Sensors : IDisposable
     }
 }
 
+// Reports overheating once per episode: above the limit for 30 readings (seconds) in a row,
+// then again only after the temperature has dropped 5 degrees below the limit.
+sealed class OverheatWatch
+{
+    int hot;
+    bool reported;
+
+    public bool Update(int degrees, int limit)
+    {
+        if (degrees > limit) hot++;
+        else
+        {
+            hot = 0;
+            if (degrees <= limit - 5) reported = false;
+        }
+        if (hot < 30 || reported) return false;
+        reported = true;
+        return true;
+    }
+
+    public static bool SelfCheck()
+    {
+        var watch = new OverheatWatch();
+        int alerts = 0;
+        Action<int, int> run = (degrees, seconds) => { for (int i = 0; i < seconds; i++) if (watch.Update(degrees, 80)) alerts++; };
+        run(81, 29); run(80, 1); run(81, 29); // interrupted: no alert
+        if (alerts != 0) return false;
+        run(81, 100); run(78, 5); run(85, 100); // one episode: one alert
+        if (alerts != 1) return false;
+        run(75, 1); run(85, 30); // cooled down first: a new alert
+        return alerts == 2;
+    }
+}
+
 sealed class Bar : Form
 {
     public static bool Quit;
@@ -319,6 +364,12 @@ sealed class Bar : Form
     static readonly string[] DefaultColors = { "Blue", "Green", "Violet", "Pink", "Yellow", "Teal" };
     const int Cpu = 0, Gpu = 1, Ram = 2, Vram = 3, Disk = 4, Net = 5, Names = 6, Power = 7; // indexes into shown; the first six also into Labels
     readonly bool[] shown = new bool[8];
+    static readonly string[] LimitNames = { "CPU orange above", "CPU red above", "GPU orange above", "GPU red above" };
+    static readonly string[] LimitKeys = { "CpuOrange", "CpuRed", "GpuOrange", "GpuRed" };
+    readonly int[] limits = { 60, 80, 60, 80 };
+    readonly OverheatWatch cpuWatch = new OverheatWatch(), gpuWatch = new OverheatWatch();
+    readonly NotifyIcon alert = new NotifyIcon { Icon = SystemIcons.Warning }; // visible only after an alert
+    bool alertsOn;
     readonly ToolTip tip = new ToolTip { ShowAlways = true, AutoPopDelay = 15000, BackColor = Color.FromArgb(44, 44, 44), ForeColor = Color.White };
     static readonly string[] ColorNames = { "White", "Gray", "Red", "Orange", "Yellow", "Lime", "Green", "Teal", "Cyan", "Blue", "Violet", "Pink" };
     static readonly int[] ColorValues = { 0xFFFFFF, 0xB0B0B0, 0xF87171, 0xFB923C, 0xFACC15, 0xA3E635, 0x4ADE80, 0x2DD4BF, 0x22D3EE, 0x60A5FA, 0xA78BFA, 0xF472B6 };
@@ -341,6 +392,18 @@ sealed class Bar : Form
         ContextMenuStrip = new ContextMenuStrip { Renderer = new DarkRenderer() };
         ContextMenuStrip.Items.Add(ShowMenu());
         ContextMenuStrip.Items.Add(ColorMenu());
+        ContextMenuStrip.Items.Add(LimitMenu());
+        alertsOn = !0.Equals(Registry.GetValue(Settings, "Alert", 1));
+        var alertItem = new ToolStripMenuItem("Overheating alert") { Checked = alertsOn, ToolTipText = "Notifies when a temperature stays in the red for 30 seconds" };
+        alertItem.Click += delegate
+        {
+            alertsOn = alertItem.Checked = !alertsOn;
+            Registry.SetValue(Settings, "Alert", alertsOn ? 1 : 0);
+        };
+        ContextMenuStrip.Items.Add(alertItem);
+        alert.BalloonTipClosed += delegate { alert.Visible = false; };
+        alert.BalloonTipClicked += delegate { alert.Visible = false; };
+        alert.MouseClick += delegate { alert.Visible = false; };
         ContextMenuStrip.Items.Add("Reset highest temperatures", null, delegate { sensors.ResetPeaks(); });
         ContextMenuStrip.Items.Add(new ToolStripSeparator());
         var left = new ToolStripMenuItem("Far left", null, delegate { SetPosition("Left"); });
@@ -392,6 +455,7 @@ sealed class Bar : Form
         {
             timer.Dispose();
             tip.Dispose();
+            alert.Dispose();
             measure.Dispose();
             if (font != null) { font.Dispose(); bold.Dispose(); }
         }
@@ -402,9 +466,21 @@ sealed class Bar : Form
     {
         sensors.Read();
         if (tip.GetToolTip(this) != sensors.Peaks) tip.SetToolTip(this, sensors.Peaks);
+        // Both watches must see every reading, so do not short-circuit.
+        bool cpuHot = cpuWatch.Update(sensors.CpuDegrees, limits[1]), gpuHot = gpuWatch.Update(sensors.GpuDegrees, limits[3]);
+        if (alertsOn && (cpuHot || gpuHot)) Alert(cpuHot, gpuHot);
         bool show = !FullScreenApp();
         if (Visible != show) Visible = show;
         if (show) Render();
+    }
+
+    void Alert(bool cpuHot, bool gpuHot)
+    {
+        string text = (cpuHot ? "CPU " + sensors.CpuTemp + " (limit " + limits[1] + "°C)  " : "") + (gpuHot ? "GPU " + sensors.GpuTemp + " (limit " + limits[3] + "°C)" : "");
+        alert.Text = "Overheating at " + DateTime.Now.ToString("t");
+        alert.Visible = true;
+        alert.ShowBalloonTip(10000, "Overheating for 30 seconds", text.Trim(), ToolTipIcon.Warning);
+        System.Media.SystemSounds.Exclamation.Play(); // Windows hides notifications during full-screen games
     }
 
     static void OpenTaskManager()
@@ -445,7 +521,7 @@ sealed class Bar : Form
         bool light = LightTaskbar(), onLeft = OnLeft();
         string now = string.Join("|", sensors.CpuName, sensors.CpuTemp, sensors.CpuLoad, sensors.GpuName, sensors.GpuTemp, sensors.GpuLoad, sensors.Ram, sensors.RamLoad, sensors.Vram, sensors.VramLoad,
             sensors.CpuPower, sensors.GpuPower, sensors.DiskUsed, sensors.DiskLoad, sensors.Upload, sensors.Download,
-            string.Join(",", labelColors), string.Join(",", shown), light, onLeft, k, bar.Left, bar.Top, height, tray.Left);
+            string.Join(",", labelColors), string.Join(",", shown), string.Join(",", limits), light, onLeft, k, bar.Left, bar.Top, height, tray.Left);
         if (now == drawn) return;
 
         Func<string, Font, int> size = (s, f) => (int)Math.Ceiling(measure.MeasureString(s, f, 9999, StringFormat.GenericTypographic).Width);
@@ -464,7 +540,12 @@ sealed class Bar : Form
         });
         Action<int, int, float> title = (i, x, y) => put(Labels[i], bold, Shade(ColorValues[labelColors[i]], light), x, y);
         Action<string, Color, int, float> right = (s, c, x, y) => put(s, bold, c, x - v(s), y);
-        Func<int, Color> heat = degrees => TempLevel(degrees) == 0 ? strong : Shade(TempLevel(degrees) == 1 ? 0xFF9F2E : 0xFF5252, light);
+        Func<int, int, int, Color> warn = (value, orange, red) =>
+        {
+            int level = Level(value, orange, red);
+            return level == 0 ? strong : Shade(level == 1 ? 0xFF9F2E : 0xFF5252, light);
+        };
+        Func<int, Color> full = percent => warn(percent, 90, 95);
         Action nextGroup = () =>
         {
             if (pen == gap) return;
@@ -482,13 +563,13 @@ sealed class Bar : Form
             if (shown[Names])
             {
                 pen += gap;
-                if (shown[Cpu]) put(sensors.CpuName, font, muted, pen, y1);
-                if (shown[Gpu]) put(sensors.GpuName, font, muted, pen, y2);
+                if (shown[Cpu]) put(sensors.CpuName, font, strong, pen, y1);
+                if (shown[Gpu]) put(sensors.GpuName, font, strong, pen, y2);
                 pen += Math.Max(shown[Cpu] ? w(sensors.CpuName) : 0, shown[Gpu] ? w(sensors.GpuName) : 0);
             }
             pen += gap + v("100°C");
-            if (shown[Cpu]) right(sensors.CpuTemp, heat(sensors.CpuDegrees), pen, y1);
-            if (shown[Gpu]) right(sensors.GpuTemp, heat(sensors.GpuDegrees), pen, y2);
+            if (shown[Cpu]) right(sensors.CpuTemp, warn(sensors.CpuDegrees, limits[0], limits[1]), pen, y1);
+            if (shown[Gpu]) right(sensors.GpuTemp, warn(sensors.GpuDegrees, limits[2], limits[3]), pen, y2);
             pen += gap + v("100%");
             if (shown[Cpu]) right(sensors.CpuLoad, strong, pen, y1);
             if (shown[Gpu]) right(sensors.GpuLoad, strong, pen, y2);
@@ -509,11 +590,11 @@ sealed class Bar : Form
             if (shown[Ram]) put(sensors.Ram, bold, strong, pen, y1);
             if (shown[Vram]) put(sensors.Vram, bold, strong, pen, y2);
             pen += v("188,8 / 188,8 GB") + gap + v("100%");
-            if (shown[Ram]) right(sensors.RamLoad, strong, pen, y1);
-            if (shown[Vram]) right(sensors.VramLoad, strong, pen, y2);
+            if (shown[Ram]) right(sensors.RamLoad, full(sensors.RamPercent), pen, y1);
+            if (shown[Vram]) right(sensors.VramLoad, full(sensors.VramPercent), pen, y2);
         }
         // Groups with one title and two short rows.
-        Action<int, string, string, string, string, int> pair = (i, name1, value1, name2, value2, valueWidth) =>
+        Action<int, string, string, Color, string, string, int> pair = (i, name1, value1, color1, name2, value2, valueWidth) =>
         {
             if (!shown[i]) return;
             nextGroup();
@@ -522,11 +603,11 @@ sealed class Bar : Form
             put(name1, font, muted, pen, top);
             put(name2, font, muted, pen, bottom);
             pen += Math.Max(w(name1), w(name2)) + gap / 2 + valueWidth;
-            right(value1, strong, pen, top);
+            right(value1, color1, pen, top);
             right(value2, strong, pen, bottom);
         };
-        pair(Disk, "used", sensors.DiskUsed, "active", sensors.DiskLoad, Math.Max(v("888 / 888 GB"), v("8,88 / 8,88 TB")));
-        pair(Net, "↑", sensors.Upload, "↓", sensors.Download, Math.Max(v("8888 KB/s"), v("888,8 MB/s")));
+        pair(Disk, "used", sensors.DiskUsed, full(sensors.DiskPercent), "active", sensors.DiskLoad, Math.Max(v("888 / 888 GB"), v("8,88 / 8,88 TB")));
+        pair(Net, "↑", sensors.Upload, strong, "↓", sensors.Download, Math.Max(v("8888 KB/s"), v("888,8 MB/s")));
 
         int width = pen + gap;
         using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
@@ -544,8 +625,8 @@ sealed class Bar : Form
         drawn = now;
     }
 
-    // 0 = normal, 1 = above 60 degrees (orange), 2 = above 80 degrees (red)
-    public static int TempLevel(int degrees) { return degrees > 80 ? 2 : degrees > 60 ? 1 : 0; }
+    // 0 = normal, 1 = orange, 2 = red
+    public static int Level(int value, int orange, int red) { return value > red ? 2 : value > orange ? 1 : 0; }
 
     // The colors are chosen for a dark taskbar, so a light one gets a darker shade.
     static Color Shade(int rgb, bool light)
@@ -577,6 +658,39 @@ sealed class Bar : Form
         if (Array.IndexOf(shown, true, 0, Labels.Length) < 0) shown[Cpu] = ((ToolStripMenuItem)menu.DropDownItems[0]).Checked = true;
         // Stay open so several items can be changed at once.
         menu.DropDown.Closing += (o, e) => e.Cancel = e.CloseReason == ToolStripDropDownCloseReason.ItemClicked;
+        return menu;
+    }
+
+    ToolStripMenuItem LimitMenu()
+    {
+        var menu = new ToolStripMenuItem("Temperature limits");
+        for (int i = 0; i < limits.Length; i++)
+        {
+            int limit = i;
+            object saved = Registry.GetValue(Settings, LimitKeys[i], null);
+            if (saved is int) limits[i] = (int)saved;
+            var sub = new ToolStripMenuItem(LimitNames[i]);
+            for (int degrees = 50; degrees <= 100; degrees += 5)
+            {
+                int value = degrees;
+                sub.DropDownItems.Add(new ToolStripMenuItem(value + "°C", null, delegate
+                {
+                    limits[limit] = value;
+                    Registry.SetValue(Settings, LimitKeys[limit], value);
+                    Render();
+                }) { Tag = value });
+            }
+            sub.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem item in sub.DropDownItems)
+                {
+                    int value = (int)item.Tag;
+                    item.Checked = value == limits[limit];
+                    item.Enabled = limit % 2 == 0 ? value < limits[limit + 1] : value > limits[limit - 1]; // orange stays below red
+                }
+            };
+            menu.DropDownItems.Add(sub);
+        }
         return menu;
     }
 
