@@ -60,3 +60,7 @@ Skip the last line if another program uses PawnIO.
 ## Limitations
 
 Main taskbar only. GPU readings come from the first NVIDIA card.
+
+## License
+
+[MIT](LICENSE). PawnIO and its modules are separate projects with their own licenses.
