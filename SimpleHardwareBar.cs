@@ -1,4 +1,4 @@
-// Simple Hardware Bar: CPU/GPU name, temperature and load, RAM usage and network speed on the Windows 11 taskbar. Build with build.ps1.
+// Simple Hardware Bar: CPU/GPU name, temperature and load, RAM and VRAM usage and network speed on the Windows 11 taskbar. Build with build.ps1.
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -33,8 +33,8 @@ static class Program
                 s.Read();
                 Thread.Sleep(1000);
                 s.Read();
-                File.WriteAllText(args[1], string.Format("CPU {0} {1} {2}\r\nGPU {3} {4} {5}\r\nRAM {6} {7}\r\nNET up {8} down {9}\r\nCPU sensor: {10}\r\n",
-                    s.CpuName, s.CpuTemp, s.CpuLoad, s.GpuName, s.GpuTemp, s.GpuLoad, s.Ram, s.RamLoad, s.Upload, s.Download, s.CpuTempStatus));
+                File.WriteAllText(args[1], string.Format("CPU {0} {1} {2}\r\nGPU {3} {4} {5}\r\nRAM {6} {7}\r\nVRAM {8} {9}\r\nNET up {10} down {11}\r\nCPU sensor: {12}\r\n",
+                    s.CpuName, s.CpuTemp, s.CpuLoad, s.GpuName, s.GpuTemp, s.GpuLoad, s.Ram, s.RamLoad, s.Vram, s.VramLoad, s.Upload, s.Download, s.CpuTempStatus));
             }
             return 0;
         }
@@ -61,7 +61,7 @@ static class Program
 sealed class Sensors : IDisposable
 {
     const string None = "–";
-    public string CpuName = "", GpuName = "", CpuTemp = None, CpuLoad = None, GpuTemp = None, GpuLoad = None, Ram = None, RamLoad = None, Upload = None, Download = None, CpuTempStatus = "";
+    public string CpuName = "", GpuName = "", CpuTemp = None, CpuLoad = None, GpuTemp = None, GpuLoad = None, Ram = None, RamLoad = None, Vram = None, VramLoad = None, Upload = None, Download = None, CpuTempStatus = "";
 
     public int CpuDegrees, GpuDegrees; // 0 when unknown
 
@@ -124,12 +124,17 @@ sealed class Sensors : IDisposable
 
         var m = new Native.MemoryStatus();
         m.Length = (uint)Marshal.SizeOf(m);
-        const double GB = 1024.0 * 1024 * 1024;
         bool ok = Native.GlobalMemoryStatusEx(ref m);
-        Ram = ok ? string.Format(CultureInfo.CurrentCulture, "{0:0.0} / {1:0.0} GB", (m.TotalPhys - m.AvailPhys) / GB, m.TotalPhys / GB) : None;
+        Ram = ok ? FormatMemory(m.TotalPhys - m.AvailPhys, m.TotalPhys) : None;
         RamLoad = ok ? m.Load + "%" : None;
 
         ReadNet();
+    }
+
+    static string FormatMemory(ulong used, ulong total)
+    {
+        const double GB = 1024.0 * 1024 * 1024;
+        return string.Format(CultureInfo.CurrentCulture, "{0:0.0} / {1:0.0} GB", used / GB, total / GB);
     }
 
     // Measures the connection Windows uses to reach the internet (Wi-Fi, cable or VPN).
@@ -191,7 +196,7 @@ sealed class Sensors : IDisposable
 
     void ReadGpu()
     {
-        GpuTemp = GpuLoad = None;
+        GpuTemp = GpuLoad = Vram = VramLoad = None;
         GpuDegrees = 0;
         try
         {
@@ -209,6 +214,13 @@ sealed class Sensors : IDisposable
             bool okU = Native.nvmlDeviceGetUtilizationRates(gpu, out u) == 0;
             if (okT) { GpuDegrees = (int)t; GpuTemp = t + "°C"; }
             if (okU) GpuLoad = u.Gpu + "%";
+            var mem = new Native.GpuMemory();
+            mem.Version = (uint)Marshal.SizeOf(mem) | 2 << 24;
+            if (Native.nvmlDeviceGetMemoryInfo_v2(gpu, ref mem) == 0 && mem.Total > 0)
+            {
+                Vram = FormatMemory(mem.Used, mem.Total);
+                VramLoad = Math.Round(100.0 * mem.Used / mem.Total) + "%";
+            }
             if (!okT && !okU) CloseNvml(); // e.g. after a driver update; the next reading reconnects
         }
         catch (DllNotFoundException) { }
@@ -233,11 +245,11 @@ sealed class Bar : Form
 {
     public static bool Quit;
     const string Settings = @"HKEY_CURRENT_USER\Software\SimpleHardwareBar";
-    static readonly string[] Labels = { "CPU", "GPU", "RAM", "NET" };
-    static readonly string[] DefaultColors = { "Blue", "Green", "Violet", "Teal" };
+    static readonly string[] Labels = { "CPU", "GPU", "RAM", "VRAM", "NET" };
+    static readonly string[] DefaultColors = { "Blue", "Green", "Violet", "Pink", "Teal" };
     static readonly string[] ColorNames = { "White", "Gray", "Red", "Orange", "Yellow", "Lime", "Green", "Teal", "Cyan", "Blue", "Violet", "Pink" };
     static readonly int[] ColorValues = { 0xFFFFFF, 0xB0B0B0, 0xF87171, 0xFB923C, 0xFACC15, 0xA3E635, 0x4ADE80, 0x2DD4BF, 0x22D3EE, 0x60A5FA, 0xA78BFA, 0xF472B6 };
-    readonly int[] labelColors = new int[4]; // index into ColorNames
+    readonly int[] labelColors = new int[Labels.Length]; // index into ColorNames
     readonly Graphics measure = Graphics.FromImage(new Bitmap(1, 1));
     Font font, bold;
     float fontScale;
@@ -347,7 +359,7 @@ sealed class Bar : Form
             fontScale = k;
         }
         bool light = LightTaskbar(), onLeft = OnLeft();
-        string now = string.Join("|", sensors.CpuName, sensors.CpuTemp, sensors.CpuLoad, sensors.GpuName, sensors.GpuTemp, sensors.GpuLoad, sensors.Ram, sensors.RamLoad,
+        string now = string.Join("|", sensors.CpuName, sensors.CpuTemp, sensors.CpuLoad, sensors.GpuName, sensors.GpuTemp, sensors.GpuLoad, sensors.Ram, sensors.RamLoad, sensors.Vram, sensors.VramLoad,
             sensors.Upload, sensors.Download, string.Join(",", labelColors), light, onLeft, k, bar.Left, bar.Top, height, tray.Left);
         if (now == drawn) return;
 
@@ -355,11 +367,13 @@ sealed class Bar : Form
         Func<string, int> w = s => size(s, font), v = s => size(s, bold); // plain text, labels and values
         int gap = (int)(10 * k);
         // Sized for the longest texts so the readings do not jump around.
-        int label = Math.Max(v("GPU"), Math.Max(v("RAM"), v("NET"))), name = Math.Max(w(sensors.CpuName), w(sensors.GpuName)), temp = v("100°C"), load = v("100%");
+        int label = Math.Max(v("CPU"), v("GPU")), name = Math.Max(w(sensors.CpuName), w(sensors.GpuName)), temp = v("100°C"), load = v("100%");
         int arrow = w("↑") + gap / 2, rate = Math.Max(v("8888 KB/s"), v("888,8 MB/s"));
-        int third = Math.Max(v("188,8 / 188,8 GB") + gap + load, 2 * (arrow + rate) + gap);
-        int x1 = gap, xn = x1 + label + gap, x2 = xn + name + gap + temp, x3 = x2 + gap + load, xs = x3 + 3 * gap / 2, x4 = xs + 3 * gap / 2, x5 = x4 + label + gap, x6 = x5 + third;
-        int width = x6 + gap;
+        int side = 3 * gap / 2; // space on each side of a separator
+        int x1 = gap, xn = x1 + label + gap, x2 = xn + name + gap + temp, x3 = x2 + gap + load, s1 = x3 + side;
+        int x4 = s1 + side, x5 = x4 + v("VRAM") + gap, x6 = x5 + v("188,8 / 188,8 GB") + gap + load, s2 = x6 + side;
+        int x7 = s2 + side, x8 = x7 + v("NET") + gap, x9 = x8 + arrow + rate;
+        int width = x9 + gap;
 
         using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
         {
@@ -379,11 +393,13 @@ sealed class Bar : Form
 
                 title(0, x1, y1); draw(sensors.CpuName, font, muted, xn, y1); right(sensors.CpuTemp, heat(sensors.CpuDegrees), x2, y1); right(sensors.CpuLoad, strong, x3, y1);
                 title(1, x1, y2); draw(sensors.GpuName, font, muted, xn, y2); right(sensors.GpuTemp, heat(sensors.GpuDegrees), x2, y2); right(sensors.GpuLoad, strong, x3, y2);
-                using (var pen = new Pen(Color.FromArgb(70, strong), Math.Max(1, (int)k))) g.DrawLine(pen, xs, y1 + 4 * k, xs, y2 + line - 4 * k);
+                using (var pen = new Pen(Color.FromArgb(70, strong), Math.Max(1, (int)k)))
+                    foreach (int x in new[] { s1, s2 }) g.DrawLine(pen, x, y1 + 4 * k, x, y2 + line - 4 * k);
                 title(2, x4, y1); draw(sensors.Ram, bold, strong, x5, y1); right(sensors.RamLoad, strong, x6, y1);
-                title(3, x4, y2);
-                draw("↑", font, muted, x5, y2); right(sensors.Upload, strong, x5 + arrow + rate, y2);
-                draw("↓", font, muted, x6 - rate - arrow, y2); right(sensors.Download, strong, x6, y2);
+                title(3, x4, y2); draw(sensors.Vram, bold, strong, x5, y2); right(sensors.VramLoad, strong, x6, y2);
+                title(4, x7, y1);
+                draw("↑", font, muted, x8, y1); right(sensors.Upload, strong, x9, y1);
+                draw("↓", font, muted, x8, y2); right(sensors.Download, strong, x9, y2);
             }
             Present(bmp, onLeft ? bar.Left : tray.Left - width, bar.Top);
         }
@@ -517,6 +533,7 @@ sealed class DarkRenderer : ToolStripProfessionalRenderer
 static class Native
 {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct GpuMemory { public uint Version; public ulong Total, Reserved, Free, Used; }
     [StructLayout(LayoutKind.Sequential)] public struct Utilization { public uint Gpu, Memory; }
     [StructLayout(LayoutKind.Sequential)]
     public struct MemoryStatus
@@ -549,6 +566,7 @@ static class Native
     [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)] public static extern int nvmlDeviceGetName(IntPtr dev, StringBuilder name, uint length);
     [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] public static extern int nvmlDeviceGetTemperature(IntPtr dev, int sensor, out uint t);
     [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] public static extern int nvmlDeviceGetUtilizationRates(IntPtr dev, out Utilization u);
+    [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] public static extern int nvmlDeviceGetMemoryInfo_v2(IntPtr dev, ref GpuMemory m);
 
     [DllImport("PawnIOLib.dll")] public static extern int pawnio_open(out IntPtr h);
     [DllImport("PawnIOLib.dll")] public static extern int pawnio_load(IntPtr h, byte[] blob, UIntPtr size);

@@ -5,6 +5,7 @@ A tiny Windows 11 program that shows live hardware readings on the taskbar:
 - **CPU**: name, temperature, load
 - **GPU**: name, temperature, load
 - **RAM**: used / total in GB and percent
+- **VRAM**: used / total graphics card memory in GB and percent
 - **NET**: upload (↑) and download (↓) of the active connection, in KB/s or MB/s (bytes, not bits)
 
 One C# file, compiled with the compiler that ships with Windows.
@@ -39,7 +40,7 @@ PawnIO gives administrator programs low-level hardware access. Some anti-cheat s
 
 A CPU or GPU temperature turns orange above 60°C and red above 80°C.
 
-Right-click the readings and open **Label colors** to pick one of 12 colors for each label (CPU, GPU, RAM, NET).
+Right-click the readings and open **Label colors** to pick one of 12 colors for each label (CPU, GPU, RAM, VRAM, NET).
 
 ## Position
 
