@@ -1,5 +1,6 @@
-// Simple Hardware Bar: CPU/GPU name, temperature and load, RAM and VRAM usage and network speed on the Windows 11 taskbar. Build with build.ps1.
+// Simple Hardware Bar: CPU/GPU temperature, load and power, RAM, VRAM, system disk and network speed on the Windows 11 taskbar. Build with build.ps1.
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -28,13 +29,22 @@ static class Program
             if (Sensors.ShortName("NVIDIA GeForce RTX 4080 SUPER") != "RTX 4080 SUPER") return 1;
             if (Sensors.FormatRate(1023 * 1024) != "1023 KB/s" || Sensors.FormatRate(1.5 * 1024 * 1024) != 1.5.ToString("0.0") + " MB/s") return 1;
             if (Bar.TempLevel(60) != 0 || Bar.TempLevel(61) != 1 || Bar.TempLevel(80) != 1 || Bar.TempLevel(81) != 2) return 1;
+            if (Sensors.Watts(0xFFFFC000, 0x4000, 14ul << 8, 1) != 2) return 1; // the energy counter wraps around
             using (var s = new Sensors())
             {
                 s.Read();
                 Thread.Sleep(1000);
                 s.Read();
-                File.WriteAllText(args[1], string.Format("CPU {0} {1} {2}\r\nGPU {3} {4} {5}\r\nRAM {6} {7}\r\nVRAM {8} {9}\r\nNET up {10} down {11}\r\nCPU sensor: {12}\r\n",
-                    s.CpuName, s.CpuTemp, s.CpuLoad, s.GpuName, s.GpuTemp, s.GpuLoad, s.Ram, s.RamLoad, s.Vram, s.VramLoad, s.Upload, s.Download, s.CpuTempStatus));
+                File.WriteAllLines(args[1], new[]
+                {
+                    "CPU " + s.CpuName + " " + s.CpuTemp + " " + s.CpuLoad + " " + s.CpuPower,
+                    "GPU " + s.GpuName + " " + s.GpuTemp + " " + s.GpuLoad + " " + s.GpuPower,
+                    "RAM " + s.Ram + " " + s.RamLoad,
+                    "VRAM " + s.Vram + " " + s.VramLoad,
+                    "DISK free " + s.DiskFree + " active " + s.DiskLoad,
+                    "NET up " + s.Upload + " down " + s.Download,
+                    "CPU sensor: " + s.CpuTempStatus,
+                });
             }
             return 0;
         }
@@ -61,11 +71,17 @@ static class Program
 sealed class Sensors : IDisposable
 {
     const string None = "–";
-    public string CpuName = "", GpuName = "", CpuTemp = None, CpuLoad = None, GpuTemp = None, GpuLoad = None, Ram = None, RamLoad = None, Vram = None, VramLoad = None, Upload = None, Download = None, CpuTempStatus = "";
+    public string CpuName = "", GpuName = "", CpuTemp = None, CpuLoad = None, GpuTemp = None, GpuLoad = None, Ram = None, RamLoad = None, Vram = None, VramLoad = None, CpuPower = None, GpuPower = None, DiskFree = None, DiskLoad = None, Upload = None, Download = None, CpuTempStatus = "";
 
     public int CpuDegrees, GpuDegrees; // 0 when unknown
+    public string Peaks = "";
 
-    PerformanceCounter cpu;
+    int cpuPeak, gpuPeak;
+    DateTime cpuPeakTime, gpuPeakTime;
+    PerformanceCounter cpu, disk;
+    readonly DriveInfo drive = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory));
+    uint energy;
+    readonly Stopwatch energyClock = new Stopwatch();
     bool nvml;
     IntPtr gpu, pawn;
     NetworkInterface net;
@@ -77,6 +93,8 @@ sealed class Sensors : IDisposable
     {
         // The same counter Task Manager uses.
         try { cpu = new PerformanceCounter("Processor Information", "% Processor Utility", "_Total"); }
+        catch (Exception) { }
+        try { disk = new PerformanceCounter("LogicalDisk", "% Idle Time", drive.Name.TrimEnd('\\')); }
         catch (Exception) { }
         CpuName = ShortName(Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", "") as string ?? "");
         OpenPawn();
@@ -120,7 +138,18 @@ sealed class Sensors : IDisposable
         CpuDegrees = ReadMsr(0x1A2, out target) && ReadMsr(0x1B1, out status) ? DecodeCpuTemp(target, status) : 0;
         CpuTemp = CpuDegrees > 0 ? CpuDegrees + "°C" : None;
 
+        CpuPower = None;
+        ulong unit, joules;
+        if (ReadMsr(0x606, out unit) && ReadMsr(0x611, out joules))
+        {
+            if (energyClock.IsRunning) CpuPower = Watts(energy, (uint)joules, unit, energyClock.Elapsed.TotalSeconds) + " W";
+            energy = (uint)joules;
+            energyClock.Restart();
+        }
+
         ReadGpu();
+        UpdatePeaks();
+        ReadDisk();
 
         var m = new Native.MemoryStatus();
         m.Length = (uint)Marshal.SizeOf(m);
@@ -185,6 +214,35 @@ sealed class Sensors : IDisposable
         return (int)((target >> 16) & 0xFF) - (int)((status >> 16) & 0x7F);
     }
 
+    // Intel SDM: MSR_RAPL_POWER_UNIT[12:8] = energy unit (1/2^n J), MSR_PKG_ENERGY_STATUS[31:0] = energy used so far.
+    public static double Watts(uint before, uint after, ulong unit, double seconds)
+    {
+        return Math.Round(unchecked(after - before) / Math.Pow(2, (unit >> 8) & 0x1F) / seconds);
+    }
+
+    void UpdatePeaks()
+    {
+        if (CpuDegrees > cpuPeak) { cpuPeak = CpuDegrees; cpuPeakTime = DateTime.Now; }
+        if (GpuDegrees > gpuPeak) { gpuPeak = GpuDegrees; gpuPeakTime = DateTime.Now; }
+        Peaks = "Highest temperatures"
+            + "\nCPU  " + (cpuPeak > 0 ? cpuPeak + "°C  at " + cpuPeakTime.ToString("t") : None)
+            + "\nGPU  " + (gpuPeak > 0 ? gpuPeak + "°C  at " + gpuPeakTime.ToString("t") : None);
+    }
+
+    public void ResetPeaks()
+    {
+        cpuPeak = gpuPeak = 0;
+        UpdatePeaks();
+    }
+
+    void ReadDisk()
+    {
+        try { DiskFree = Math.Round(drive.AvailableFreeSpace / 1024.0 / 1024 / 1024) + " GB"; }
+        catch (IOException) { DiskFree = None; }
+        try { DiskLoad = disk == null ? None : Math.Round(Math.Max(0, 100 - disk.NextValue())) + "%"; }
+        catch (Exception) { DiskLoad = None; }
+    }
+
     bool ReadMsr(ulong msr, out ulong value)
     {
         var output = new ulong[1];
@@ -196,7 +254,7 @@ sealed class Sensors : IDisposable
 
     void ReadGpu()
     {
-        GpuTemp = GpuLoad = Vram = VramLoad = None;
+        GpuTemp = GpuLoad = GpuPower = Vram = VramLoad = None;
         GpuDegrees = 0;
         try
         {
@@ -214,6 +272,8 @@ sealed class Sensors : IDisposable
             bool okU = Native.nvmlDeviceGetUtilizationRates(gpu, out u) == 0;
             if (okT) { GpuDegrees = (int)t; GpuTemp = t + "°C"; }
             if (okU) GpuLoad = u.Gpu + "%";
+            uint milliwatts;
+            if (Native.nvmlDeviceGetPowerUsage(gpu, out milliwatts) == 0) GpuPower = Math.Round(milliwatts / 1000.0) + " W";
             var mem = new Native.GpuMemory();
             mem.Version = (uint)Marshal.SizeOf(mem) | 2 << 24;
             if (Native.nvmlDeviceGetMemoryInfo_v2(gpu, ref mem) == 0 && mem.Total > 0)
@@ -238,6 +298,7 @@ sealed class Sensors : IDisposable
         ClosePawn();
         CloseNvml();
         if (cpu != null) cpu.Dispose();
+        if (disk != null) disk.Dispose();
     }
 }
 
@@ -245,8 +306,11 @@ sealed class Bar : Form
 {
     public static bool Quit;
     const string Settings = @"HKEY_CURRENT_USER\Software\SimpleHardwareBar";
-    static readonly string[] Labels = { "CPU", "GPU", "RAM", "VRAM", "NET" };
-    static readonly string[] DefaultColors = { "Blue", "Green", "Violet", "Pink", "Teal" };
+    static readonly string[] Labels = { "CPU", "GPU", "RAM", "VRAM", "DISK", "NET" };
+    static readonly string[] DefaultColors = { "Blue", "Green", "Violet", "Pink", "Yellow", "Teal" };
+    const int Cpu = 0, Gpu = 1, Ram = 2, Vram = 3, Disk = 4, Net = 5, Names = 6, Power = 7; // indexes into shown; the first six also into Labels
+    readonly bool[] shown = new bool[8];
+    readonly ToolTip tip = new ToolTip { ShowAlways = true, AutoPopDelay = 15000, BackColor = Color.FromArgb(44, 44, 44), ForeColor = Color.White };
     static readonly string[] ColorNames = { "White", "Gray", "Red", "Orange", "Yellow", "Lime", "Green", "Teal", "Cyan", "Blue", "Violet", "Pink" };
     static readonly int[] ColorValues = { 0xFFFFFF, 0xB0B0B0, 0xF87171, 0xFB923C, 0xFACC15, 0xA3E635, 0x4ADE80, 0x2DD4BF, 0x22D3EE, 0x60A5FA, 0xA78BFA, 0xF472B6 };
     readonly int[] labelColors = new int[Labels.Length]; // index into ColorNames
@@ -266,7 +330,9 @@ sealed class Bar : Form
         StartPosition = FormStartPosition.Manual;
         measure.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         ContextMenuStrip = new ContextMenuStrip { Renderer = new DarkRenderer() };
+        ContextMenuStrip.Items.Add(ShowMenu());
         ContextMenuStrip.Items.Add(ColorMenu());
+        ContextMenuStrip.Items.Add("Reset highest temperatures", null, delegate { sensors.ResetPeaks(); });
         ContextMenuStrip.Items.Add(new ToolStripSeparator());
         var left = new ToolStripMenuItem("Far left", null, delegate { SetPosition("Left"); });
         var right = new ToolStripMenuItem("Next to the tray icons", null, delegate { SetPosition("Right"); });
@@ -281,6 +347,7 @@ sealed class Bar : Form
         };
         ContextMenuStrip.Items.Add("Exit", null, delegate { Quit = true; Close(); });
         timer.Tick += delegate { Tick(); };
+        MouseClick += (o, e) => { if (e.Button == MouseButtons.Left) OpenTaskManager(); };
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -315,6 +382,7 @@ sealed class Bar : Form
         if (disposing)
         {
             timer.Dispose();
+            tip.Dispose();
             measure.Dispose();
             if (font != null) { font.Dispose(); bold.Dispose(); }
         }
@@ -324,9 +392,16 @@ sealed class Bar : Form
     void Tick()
     {
         sensors.Read();
+        if (tip.GetToolTip(this) != sensors.Peaks) tip.SetToolTip(this, sensors.Peaks);
         bool show = !FullScreenApp();
         if (Visible != show) Visible = show;
         if (show) Render();
+    }
+
+    static void OpenTaskManager()
+    {
+        try { Process.Start(Path.Combine(Environment.SystemDirectory, "taskmgr.exe")); }
+        catch (System.ComponentModel.Win32Exception) { } // e.g. the administrator prompt was declined
     }
 
     bool FullScreenApp()
@@ -360,46 +435,100 @@ sealed class Bar : Form
         }
         bool light = LightTaskbar(), onLeft = OnLeft();
         string now = string.Join("|", sensors.CpuName, sensors.CpuTemp, sensors.CpuLoad, sensors.GpuName, sensors.GpuTemp, sensors.GpuLoad, sensors.Ram, sensors.RamLoad, sensors.Vram, sensors.VramLoad,
-            sensors.Upload, sensors.Download, string.Join(",", labelColors), light, onLeft, k, bar.Left, bar.Top, height, tray.Left);
+            sensors.CpuPower, sensors.GpuPower, sensors.DiskFree, sensors.DiskLoad, sensors.Upload, sensors.Download,
+            string.Join(",", labelColors), string.Join(",", shown), light, onLeft, k, bar.Left, bar.Top, height, tray.Left);
         if (now == drawn) return;
 
         Func<string, Font, int> size = (s, f) => (int)Math.Ceiling(measure.MeasureString(s, f, 9999, StringFormat.GenericTypographic).Width);
         Func<string, int> w = s => size(s, font), v = s => size(s, bold); // plain text, labels and values
-        int gap = (int)(10 * k);
-        // Sized for the longest texts so the readings do not jump around.
-        int label = Math.Max(v("CPU"), v("GPU")), name = Math.Max(w(sensors.CpuName), w(sensors.GpuName)), temp = v("100°C"), load = v("100%");
-        int arrow = w("↑") + gap / 2, rate = Math.Max(v("8888 KB/s"), v("888,8 MB/s"));
-        int side = 3 * gap / 2; // space on each side of a separator
-        int x1 = gap, xn = x1 + label + gap, x2 = xn + name + gap + temp, x3 = x2 + gap + load, s1 = x3 + side;
-        int x4 = s1 + side, x5 = x4 + v("VRAM") + gap, x6 = x5 + v("188,8 / 188,8 GB") + gap + load, s2 = x6 + side;
-        int x7 = s2 + side, x8 = x7 + v("NET") + gap, x9 = x8 + arrow + rate;
-        int width = x9 + gap;
+        int gap = (int)(10 * k), side = 3 * gap / 2;
+        Color strong = light ? Color.Black : Color.White, muted = light ? Color.FromArgb(80, 80, 80) : Color.FromArgb(185, 185, 185);
+        float line = font.GetHeight(measure), top = (float)Math.Round(height / 2f - line), bottom = (float)Math.Round(height / 2f), middle = (float)Math.Round((height - line) / 2);
 
+        // Lay everything out from left to right first, because the bitmap needs the final width.
+        var texts = new List<Action<Graphics>>();
+        var separators = new List<int>();
+        int pen = gap;
+        Action<string, Font, Color, int, float> put = (s, f, c, x, y) => texts.Add(g =>
+        {
+            using (var brush = new SolidBrush(c)) g.DrawString(s, f, brush, x, y, StringFormat.GenericTypographic);
+        });
+        Action<int, int, float> title = (i, x, y) => put(Labels[i], bold, Shade(ColorValues[labelColors[i]], light), x, y);
+        Action<string, Color, int, float> right = (s, c, x, y) => put(s, bold, c, x - v(s), y);
+        Func<int, Color> heat = degrees => TempLevel(degrees) == 0 ? strong : Shade(TempLevel(degrees) == 1 ? 0xFF9F2E : 0xFF5252, light);
+        Action nextGroup = () =>
+        {
+            if (pen == gap) return;
+            separators.Add(pen + side);
+            pen += 2 * side;
+        };
+
+        // Column widths fit the longest texts so the readings do not jump around.
+        if (shown[Cpu] || shown[Gpu])
+        {
+            float y1 = shown[Gpu] ? top : middle, y2 = shown[Cpu] ? bottom : middle;
+            if (shown[Cpu]) title(Cpu, pen, y1);
+            if (shown[Gpu]) title(Gpu, pen, y2);
+            pen += Math.Max(v("CPU"), v("GPU"));
+            if (shown[Names])
+            {
+                pen += gap;
+                if (shown[Cpu]) put(sensors.CpuName, font, muted, pen, y1);
+                if (shown[Gpu]) put(sensors.GpuName, font, muted, pen, y2);
+                pen += Math.Max(shown[Cpu] ? w(sensors.CpuName) : 0, shown[Gpu] ? w(sensors.GpuName) : 0);
+            }
+            pen += gap + v("100°C");
+            if (shown[Cpu]) right(sensors.CpuTemp, heat(sensors.CpuDegrees), pen, y1);
+            if (shown[Gpu]) right(sensors.GpuTemp, heat(sensors.GpuDegrees), pen, y2);
+            pen += gap + v("100%");
+            if (shown[Cpu]) right(sensors.CpuLoad, strong, pen, y1);
+            if (shown[Gpu]) right(sensors.GpuLoad, strong, pen, y2);
+            if (shown[Power])
+            {
+                pen += gap + v("888 W");
+                if (shown[Cpu]) right(sensors.CpuPower, strong, pen, y1);
+                if (shown[Gpu]) right(sensors.GpuPower, strong, pen, y2);
+            }
+        }
+        if (shown[Ram] || shown[Vram])
+        {
+            nextGroup();
+            float y1 = shown[Vram] ? top : middle, y2 = shown[Ram] ? bottom : middle;
+            if (shown[Ram]) title(Ram, pen, y1);
+            if (shown[Vram]) title(Vram, pen, y2);
+            pen += v(shown[Vram] ? "VRAM" : "RAM") + gap;
+            if (shown[Ram]) put(sensors.Ram, bold, strong, pen, y1);
+            if (shown[Vram]) put(sensors.Vram, bold, strong, pen, y2);
+            pen += v("188,8 / 188,8 GB") + gap + v("100%");
+            if (shown[Ram]) right(sensors.RamLoad, strong, pen, y1);
+            if (shown[Vram]) right(sensors.VramLoad, strong, pen, y2);
+        }
+        // Groups with one title and two short rows.
+        Action<int, string, string, string, string, int> pair = (i, name1, value1, name2, value2, valueWidth) =>
+        {
+            if (!shown[i]) return;
+            nextGroup();
+            title(i, pen, top);
+            pen += v(Labels[i]) + gap;
+            put(name1, font, muted, pen, top);
+            put(name2, font, muted, pen, bottom);
+            pen += Math.Max(w(name1), w(name2)) + gap / 2 + valueWidth;
+            right(value1, strong, pen, top);
+            right(value2, strong, pen, bottom);
+        };
+        pair(Disk, "free", sensors.DiskFree, "active", sensors.DiskLoad, Math.Max(v("8888 GB"), v(sensors.DiskFree)));
+        pair(Net, "↑", sensors.Upload, "↓", sensors.Download, Math.Max(v("8888 KB/s"), v("888,8 MB/s")));
+
+        int width = pen + gap;
         using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
         {
             using (var g = Graphics.FromImage(bmp))
+            using (var thin = new Pen(Color.FromArgb(70, strong), Math.Max(1, (int)k)))
             {
-                g.Clear(Color.FromArgb(1, 0, 0, 0)); // almost transparent, but still catches the right mouse button
+                g.Clear(Color.FromArgb(1, 0, 0, 0)); // almost transparent, but still catches the mouse
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                Color strong = light ? Color.Black : Color.White, muted = light ? Color.FromArgb(80, 80, 80) : Color.FromArgb(185, 185, 185);
-                float line = font.GetHeight(g), y1 = (float)Math.Round(height / 2f - line), y2 = (float)Math.Round(height / 2f);
-                Action<string, Font, Color, float, float> draw = (s, f, c, x, y) =>
-                {
-                    using (var brush = new SolidBrush(c)) g.DrawString(s, f, brush, x, y, StringFormat.GenericTypographic);
-                };
-                Action<int, float, float> title = (i, x, y) => draw(Labels[i], bold, Shade(ColorValues[labelColors[i]], light), x, y);
-                Action<string, Color, float, float> right = (s, c, x, y) => draw(s, bold, c, x - v(s), y);
-                Func<int, Color> heat = degrees => TempLevel(degrees) == 0 ? strong : Shade(TempLevel(degrees) == 1 ? 0xFF9F2E : 0xFF5252, light);
-
-                title(0, x1, y1); draw(sensors.CpuName, font, muted, xn, y1); right(sensors.CpuTemp, heat(sensors.CpuDegrees), x2, y1); right(sensors.CpuLoad, strong, x3, y1);
-                title(1, x1, y2); draw(sensors.GpuName, font, muted, xn, y2); right(sensors.GpuTemp, heat(sensors.GpuDegrees), x2, y2); right(sensors.GpuLoad, strong, x3, y2);
-                using (var pen = new Pen(Color.FromArgb(70, strong), Math.Max(1, (int)k)))
-                    foreach (int x in new[] { s1, s2 }) g.DrawLine(pen, x, y1 + 4 * k, x, y2 + line - 4 * k);
-                title(2, x4, y1); draw(sensors.Ram, bold, strong, x5, y1); right(sensors.RamLoad, strong, x6, y1);
-                title(3, x4, y2); draw(sensors.Vram, bold, strong, x5, y2); right(sensors.VramLoad, strong, x6, y2);
-                title(4, x7, y1);
-                draw("↑", font, muted, x8, y1); right(sensors.Upload, strong, x9, y1);
-                draw("↓", font, muted, x8, y2); right(sensors.Download, strong, x9, y2);
+                foreach (var text in texts) text(g);
+                foreach (int x in separators) g.DrawLine(thin, x, top + 4 * k, x, bottom + line - 4 * k);
             }
             Present(bmp, onLeft ? bar.Left : tray.Left - width, bar.Top);
         }
@@ -414,6 +543,32 @@ sealed class Bar : Form
     {
         double f = light ? 0.55 : 1;
         return Color.FromArgb((int)((rgb >> 16 & 255) * f), (int)((rgb >> 8 & 255) * f), (int)((rgb & 255) * f));
+    }
+
+    ToolStripMenuItem ShowMenu()
+    {
+        var menu = new ToolStripMenuItem("Show");
+        for (int i = 0; i < shown.Length; i++)
+        {
+            int item = i;
+            string key = "Show" + (i < Labels.Length ? Labels[i] : i == Names ? "Names" : "Power");
+            shown[i] = !0.Equals(Registry.GetValue(Settings, key, 1));
+            if (i == Labels.Length) menu.DropDownItems.Add(new ToolStripSeparator());
+            var entry = new ToolStripMenuItem(i < Labels.Length ? Labels[i] : i == Names ? "CPU and GPU names" : "CPU and GPU power (W)") { Checked = shown[i] };
+            entry.Click += delegate
+            {
+                // Something has to stay visible, otherwise there is nothing left to right-click.
+                if (item < Labels.Length && shown[item] && Array.FindAll(shown, x => x).Length - (shown[Names] ? 1 : 0) - (shown[Power] ? 1 : 0) == 1) return;
+                shown[item] = entry.Checked = !shown[item];
+                Registry.SetValue(Settings, key, shown[item] ? 1 : 0);
+                Render();
+            };
+            menu.DropDownItems.Add(entry);
+        }
+        if (Array.IndexOf(shown, true, 0, Labels.Length) < 0) shown[Cpu] = ((ToolStripMenuItem)menu.DropDownItems[0]).Checked = true;
+        // Stay open so several items can be changed at once.
+        menu.DropDown.Closing += (o, e) => e.Cancel = e.CloseReason == ToolStripDropDownCloseReason.ItemClicked;
+        return menu;
     }
 
     ToolStripMenuItem ColorMenu()
@@ -567,6 +722,7 @@ static class Native
     [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] public static extern int nvmlDeviceGetTemperature(IntPtr dev, int sensor, out uint t);
     [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] public static extern int nvmlDeviceGetUtilizationRates(IntPtr dev, out Utilization u);
     [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] public static extern int nvmlDeviceGetMemoryInfo_v2(IntPtr dev, ref GpuMemory m);
+    [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)] public static extern int nvmlDeviceGetPowerUsage(IntPtr dev, out uint milliwatts);
 
     [DllImport("PawnIOLib.dll")] public static extern int pawnio_open(out IntPtr h);
     [DllImport("PawnIOLib.dll")] public static extern int pawnio_load(IntPtr h, byte[] blob, UIntPtr size);

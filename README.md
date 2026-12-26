@@ -2,10 +2,11 @@
 
 A tiny Windows 11 program that shows live hardware readings on the taskbar:
 
-- **CPU**: name, temperature, load
-- **GPU**: name, temperature, load
+- **CPU**: name, temperature, load, power in watts
+- **GPU**: name, temperature, load, power in watts
 - **RAM**: used / total in GB and percent
 - **VRAM**: used / total graphics card memory in GB and percent
+- **DISK**: free space and activity of the system disk
 - **NET**: upload (↑) and download (↓) of the active connection, in KB/s or MB/s (bytes, not bits)
 
 One C# file, compiled with the compiler that ships with Windows.
@@ -14,7 +15,7 @@ One C# file, compiled with the compiler that ships with Windows.
 
 - Windows 11, 64-bit
 - NVIDIA graphics card for the GPU readings (uses NVML from the NVIDIA driver)
-- Intel processor and the [PawnIO](https://pawnio.eu/) driver for the CPU temperature
+- Intel processor and the [PawnIO](https://pawnio.eu/) driver for the CPU temperature and power
 
 Readings that are not available show `–`.
 
@@ -36,11 +37,17 @@ The installer:
 
 PawnIO gives administrator programs low-level hardware access. Some anti-cheat systems may object to such drivers.
 
+## Use
+
+- **Click** the readings to open Task Manager.
+- **Hover** over them to see the highest CPU and GPU temperature since the program started. **Reset highest temperatures** in the right-click menu starts over.
+- **Right-click** and open **Show** to choose what is visible.
+
 ## Colors
 
 A CPU or GPU temperature turns orange above 60°C and red above 80°C.
 
-Right-click the readings and open **Label colors** to pick one of 12 colors for each label (CPU, GPU, RAM, VRAM, NET).
+Right-click the readings and open **Label colors** to pick one of 12 colors for each label (CPU, GPU, RAM, VRAM, DISK, NET).
 
 ## Position
 
