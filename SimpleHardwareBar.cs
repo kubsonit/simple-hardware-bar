@@ -1,4 +1,4 @@
-// Simple Hardware Bar: CPU/GPU temperature, load and power, RAM, VRAM, system disk and network speed on the Windows 11 taskbar. Build with build.ps1.
+// Simple Hardware Bar: CPU/GPU temperature, load and power, RAM, VRAM, system disk and network speed on the Windows taskbar. Build with build.ps1.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -61,7 +61,7 @@ static class Program
             Native.SetProcessDpiAwarenessContext((IntPtr)(-4));
             using (var sensors = new Sensors())
             {
-                // Restarting Explorer destroys the taskbar and our window with it, so create the window again.
+                // Restarting Explorer replaces the taskbar, so create the window again on the new one.
                 while (!Bar.Quit)
                 {
                     if (Native.FindWindow("Shell_TrayWnd", null) == IntPtr.Zero) { Thread.Sleep(1000); continue; }
@@ -486,6 +486,7 @@ sealed class Bar : Form
 
     void Tick()
     {
+        if (!Native.IsWindow(taskbar)) { Close(); return; } // Explorer restarted; Main opens a new window. After Application.ExitThread every new window would close at once
         sensors.Read();
         UpdateTip();
         TrackWindow();
@@ -596,6 +597,9 @@ sealed class Bar : Form
         Native.Rect bar, tray;
         IntPtr trayWnd = Native.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
         if (!Native.GetWindowRect(taskbar, out bar) || !Native.GetWindowRect(trayWnd, out tray)) return;
+        int end = tray.Left;
+        Native.Rect tasks; // Windows 10 puts the news button between the task buttons and the tray
+        if (!Windows11 && Native.GetWindowRect(Native.FindWindowEx(taskbar, IntPtr.Zero, "ReBarWindow32", null), out tasks)) end = Math.Min(end, tasks.Right);
 
         float k = Native.GetDpiForWindow(taskbar) / 96f;
         int height = bar.Bottom - bar.Top;
@@ -604,13 +608,13 @@ sealed class Bar : Form
             if (font != null) { font.Dispose(); bold.Dispose(); icons.Dispose(); }
             font = new Font("Segoe UI", 14 * k, GraphicsUnit.Pixel);
             bold = new Font("Segoe UI Semibold", 14 * k, GraphicsUnit.Pixel);
-            icons = new Font("Segoe Fluent Icons", 18 * k, GraphicsUnit.Pixel);
+            icons = new Font(Windows11 ? "Segoe Fluent Icons" : "Segoe MDL2 Assets", 18 * k, GraphicsUnit.Pixel);
             fontScale = k;
         }
         bool light = LightTaskbar(), onLeft = OnLeft(), saved = DateTime.Now - shotTime < TimeSpan.FromSeconds(2);
         string now = string.Join("|", sensors.CpuName, sensors.CpuTemp, sensors.CpuLoad, sensors.GpuName, sensors.GpuTemp, sensors.GpuLoad, sensors.Ram, sensors.RamLoad, sensors.Vram, sensors.VramLoad,
             sensors.CpuPower, sensors.GpuPower, sensors.DiskUsed, sensors.DiskLoad, sensors.Upload, sensors.Download,
-            string.Join(",", labelColors), string.Join(",", shown), string.Join(",", limits), saved, light, onLeft, k, bar.Left, bar.Top, height, tray.Left);
+            string.Join(",", labelColors), string.Join(",", shown), string.Join(",", limits), saved, light, onLeft, k, bar.Left, bar.Top, height, end);
         if (now == drawn) return;
 
         Func<string, Font, int> size = (s, f) => (int)Math.Ceiling(measure.MeasureString(s, f, 9999, StringFormat.GenericTypographic).Width);
@@ -719,7 +723,7 @@ sealed class Bar : Form
                 foreach (var text in texts) text(g);
                 foreach (int x in separators) g.DrawLine(thin, x, top + 4 * k, x, bottom + line - 4 * k);
             }
-            Present(bmp, onLeft ? bar.Left : tray.Left - width, bar.Top);
+            Present(bmp, onLeft ? bar.Left : end - width, bar.Top);
         }
         drawn = now;
     }
@@ -833,8 +837,11 @@ sealed class Bar : Form
     // The left end is only free when the Start button and icons are centered (the Windows 11 default).
     static bool OnLeft() { return CenteredTaskbar() && (Registry.GetValue(Settings, "Position", null) as string) == "Left"; }
 
+    static readonly bool Windows11 = int.Parse((string)Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber", "0")) >= 22000;
+
     static bool CenteredTaskbar()
     {
+        if (!Windows11) return false;
         object v = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAl", 1);
         return !(v is int) || (int)v != 0;
     }
@@ -1054,6 +1061,7 @@ static class Native
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, int relation);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, int flags);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attribute, out Rect value, int size);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid id, uint flags, IntPtr token, out string path);
     [DllImport("user32.dll")] public static extern IntPtr SetWindowLongPtr(IntPtr h, int index, IntPtr value);

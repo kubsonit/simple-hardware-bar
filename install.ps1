@@ -4,19 +4,25 @@ param([ValidateSet('Left', 'Right')][string]$Position)
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path "$PSScriptRoot\SimpleHardwareBar.exe")) { throw 'Run build.ps1 first.' }
 $target = "$env:ProgramFiles\SimpleHardwareBar"
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+# The program runs as administrator, so it must live where ordinary programs cannot replace it.
+New-Item -ItemType Directory -Force $target | Out-Null
 
 if (-not (Test-Path "$env:ProgramFiles\PawnIO\PawnIOLib.dll")) {
-    winget install --id namazso.PawnIO --exact --source winget
+    # Not winget, because a fresh Windows 10 does not have it. Same file, checksum and switches as in the winget package.
+    $setup = "$target\PawnIO_setup.exe"
+    try {
+        Invoke-WebRequest -UseBasicParsing 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe' -OutFile $setup
+        if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032') { throw 'PawnIO checksum mismatch.' }
+        Start-Process $setup '-install -silent' -Wait
+    } finally { Remove-Item $setup -ErrorAction SilentlyContinue }
     if (-not (Test-Path "$env:ProgramFiles\PawnIO\PawnIOLib.dll")) { throw 'PawnIO was not installed.' }
 }
 
 Get-Process SimpleHardwareBar -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru | Wait-Process
-# The program runs as administrator, so it must live where ordinary programs cannot replace it.
-New-Item -ItemType Directory -Force $target | Out-Null
 
 if (-not (Test-Path "$target\IntelMSR.bin")) {
     $zip = "$target\modules.zip"
-    [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
     Invoke-WebRequest -UseBasicParsing 'https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip' -OutFile $zip
     try {
         if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d') { throw 'PawnIO module checksum mismatch.' }

@@ -1,6 +1,6 @@
 # Simple Hardware Bar
 
-A tiny Windows 11 program that shows live hardware readings on the taskbar:
+A tiny Windows 10 and 11 program that shows live hardware readings on the taskbar:
 
 - **CPU**: name, temperature, load, power in watts
 - **GPU**: name, temperature, load, power in watts
@@ -13,7 +13,7 @@ One C# file, compiled with the compiler that ships with Windows.
 
 ## Requirements
 
-- Windows 11, 64-bit
+- Windows 10 or 11, 64-bit
 - NVIDIA graphics card for the GPU readings (uses NVML from the NVIDIA driver)
 - Intel processor and the [PawnIO](https://pawnio.eu/) driver for the CPU temperature and power
 
@@ -30,7 +30,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 The installer:
 
-- installs PawnIO with winget, if it is missing
+- downloads and installs [PawnIO](https://github.com/namazso/PawnIO.Setup), if it is missing, and checks its SHA-256
 - downloads the Intel module from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) and checks its SHA-256
 - copies the program to `C:\Program Files\SimpleHardwareBar`
 - registers a scheduled task that starts it at logon as administrator (needed to read the CPU temperature)
@@ -60,7 +60,7 @@ When a temperature stays above its red limit for 30 seconds, you get one Windows
 
 Right-click the readings to choose:
 
-- **Far left** of the taskbar, available when the taskbar icons are centered. The Windows widgets button uses the same spot, so turn it off if they overlap.
+- **Far left** of the taskbar, available in Windows 11 when the taskbar icons are centered. The Windows widgets button uses the same spot, so turn it off if they overlap.
 - **Next to the tray icons** (default)
 
 The installer can set it too: `install.ps1 -Position Left`.
@@ -74,10 +74,9 @@ Stop-Process -Name SimpleHardwareBar
 Unregister-ScheduledTask SimpleHardwareBar -Confirm:$false
 Remove-Item "$env:ProgramFiles\SimpleHardwareBar" -Recurse
 Remove-Item HKCU:\Software\SimpleHardwareBar -ErrorAction SilentlyContinue
-winget uninstall --id namazso.PawnIO
 ```
 
-Skip the last line if another program uses PawnIO.
+Then remove PawnIO in **Settings > Apps**, unless another program uses it.
 
 ## Limitations
 
