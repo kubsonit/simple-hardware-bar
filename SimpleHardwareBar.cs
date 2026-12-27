@@ -387,6 +387,7 @@ sealed class Bar : Form
     static readonly int[] HideOrder = { Names, Net, Disk, Power, Vram, Ram, Camera }; // least important first; CPU and GPU always stay
     string hidden = ""; // what did not fit, for the tooltip
     volatile int iconsLeft = int.MaxValue, iconsRight = int.MinValue; // edges of the taskbar icons; these values mean unknown
+    volatile int widgetsRight = int.MinValue; // where the widgets button ends, when there is one
     volatile bool scanning;
     int ticks;
     string drawn; // what is on screen now; an unchanged reading is not drawn again
@@ -519,17 +520,19 @@ sealed class Bar : Form
             var request = new CacheRequest();
             request.Add(AutomationElement.BoundingRectangleProperty);
             request.Add(AutomationElement.AutomationIdProperty);
-            int left = int.MaxValue, right = int.MinValue, end = TaskbarEnd();
+            int left = int.MaxValue, right = int.MinValue, widgets = int.MinValue, end = TaskbarEnd();
             using (request.Activate())
                 foreach (AutomationElement button in AutomationElement.FromHandle(taskbar).FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)))
                 {
                     var r = button.Cached.BoundingRectangle;
-                    if (r.IsEmpty || r.Width < 1 || r.Left >= end || button.Cached.AutomationId == "WidgetsButton") continue;
+                    if (r.IsEmpty || r.Width < 1 || r.Left >= end) continue;
+                    if (button.Cached.AutomationId == "WidgetsButton") { widgets = (int)r.Right; continue; }
                     left = Math.Min(left, (int)r.Left);
                     right = Math.Max(right, (int)r.Right);
                 }
             iconsLeft = left;
             iconsRight = right;
+            widgetsRight = widgets;
         }
         catch (Exception) { } // Explorer is restarting or busy: keep the last positions. Any other failure only costs the automatic hiding
     }
@@ -676,11 +679,11 @@ sealed class Bar : Form
             fontScale = k;
         }
         bool light = LightTaskbar(), onLeft = OnLeft(), saved = DateTime.Now - shotTime < TimeSpan.FromSeconds(2);
-        int first = iconsLeft, last = iconsRight;
-        int room = first > last ? int.MaxValue : onLeft ? first - bar.Left : end - last;
+        int first = iconsLeft, last = iconsRight, start = Math.Max(bar.Left, widgetsRight); // far left begins after the widgets button
+        int room = first > last ? int.MaxValue : onLeft ? first - start : end - last;
         string now = string.Join("|", sensors.CpuName, sensors.CpuTemp, sensors.CpuLoad, sensors.GpuName, sensors.GpuTemp, sensors.GpuLoad, sensors.Ram, sensors.RamLoad, sensors.Vram, sensors.VramLoad,
             sensors.CpuPower, sensors.GpuPower, sensors.DiskUsed, sensors.DiskLoad, sensors.Upload, sensors.Download,
-            string.Join(",", labelColors), string.Join(",", shown), string.Join(",", limits), saved, light, onLeft, k, bar.Left, bar.Top, height, end, room);
+            string.Join(",", labelColors), string.Join(",", shown), string.Join(",", limits), saved, light, onLeft, k, start, bar.Top, height, end, room);
         if (now == drawn) return;
 
         Func<string, Font, int> size = (s, f) => (int)Math.Ceiling(measure.MeasureString(s, f, 9999, StringFormat.GenericTypographic).Width);
@@ -799,7 +802,7 @@ sealed class Bar : Form
                 foreach (var text in texts) text(g);
                 foreach (int x in separators) g.DrawLine(thin, x, top + 4 * k, x, bottom + line - 4 * k);
             }
-            Present(bmp, onLeft ? bar.Left : end - width, bar.Top);
+            Present(bmp, onLeft ? start : end - width, bar.Top);
         }
         drawn = now;
     }

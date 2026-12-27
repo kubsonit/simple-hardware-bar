@@ -62,7 +62,7 @@ When a temperature stays above its red limit for 30 seconds, you get one Windows
 
 Right-click the readings to choose:
 
-- **Far left** of the taskbar, available in Windows 11 when the taskbar icons are centered. The Windows widgets button uses the same spot, so turn it off if they overlap.
+- **Far left** of the taskbar, available in Windows 11 when the taskbar icons are centered. When the Windows widgets button is there, the readings start right after it.
 - **Next to the tray icons** (default)
 
 The installer can set it too: `install.ps1 -Position Left`.
