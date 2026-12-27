@@ -7,12 +7,14 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -32,7 +34,7 @@ static class Program
             if (Sensors.ShortName("NVIDIA GeForce RTX 4080 SUPER") != "RTX 4080 SUPER") return 1;
             if (Sensors.FormatRate(1023 * 1024) != "1023 KB/s" || Sensors.FormatRate(1.5 * 1024 * 1024) != 1.5.ToString("0.0") + " MB/s") return 1;
             if (Bar.Level(60, 60, 80) != 0 || Bar.Level(61, 60, 80) != 1 || Bar.Level(80, 60, 80) != 1 || Bar.Level(81, 60, 80) != 2) return 1;
-            if (!OverheatWatch.SelfCheck()) return 1;
+            if (!OverheatWatch.SelfCheck() || !Bar.SelfCheck()) return 1;
             if (Sensors.FormatDisk(1.21e12, 2.0003e12) != 1.21.ToString("0.00") + " / 2 TB" || Sensors.FormatDisk(3e11, 5.12e11) != "300 / 512 GB") return 1;
             if (Sensors.Watts(0xFFFFC000, 0x4000, 14ul << 8, 1) != 2) return 1; // the energy counter wraps around
             using (var s = new Sensors())
@@ -382,6 +384,11 @@ sealed class Bar : Form
     DateTime shotTime; // when the last screenshot was taken; the icon shows a check mark for a moment
     IntPtr lastWindow;
     float fontScale;
+    static readonly int[] HideOrder = { Names, Net, Disk, Power, Vram, Ram, Camera }; // least important first; CPU and GPU always stay
+    string hidden = ""; // what did not fit, for the tooltip
+    volatile int iconsLeft = int.MaxValue, iconsRight = int.MinValue; // edges of the taskbar icons; these values mean unknown
+    volatile bool scanning;
+    int ticks;
     string drawn; // what is on screen now; an unchanged reading is not drawn again
     readonly Sensors sensors;
     readonly IntPtr taskbar = Native.FindWindow("Shell_TrayWnd", null);
@@ -495,7 +502,67 @@ sealed class Bar : Form
         if (alertsOn && (cpuHot || gpuHot)) Alert(cpuHot, gpuHot);
         bool show = !FullScreenApp();
         if (Visible != show) Visible = show;
-        if (show) Render();
+        if (!show) return;
+        if (ticks++ % 2 == 0 && !scanning)
+        {
+            scanning = true;
+            ThreadPool.QueueUserWorkItem(delegate { try { FindIcons(); } finally { scanning = false; } });
+        }
+        Render();
+    }
+
+    // Finds where the Start button and the program icons begin and end. Runs in the background, because Explorer can answer slowly.
+    void FindIcons()
+    {
+        try
+        {
+            var request = new CacheRequest();
+            request.Add(AutomationElement.BoundingRectangleProperty);
+            request.Add(AutomationElement.AutomationIdProperty);
+            int left = int.MaxValue, right = int.MinValue, end = TaskbarEnd();
+            using (request.Activate())
+                foreach (AutomationElement button in AutomationElement.FromHandle(taskbar).FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)))
+                {
+                    var r = button.Cached.BoundingRectangle;
+                    if (r.IsEmpty || r.Width < 1 || r.Left >= end || button.Cached.AutomationId == "WidgetsButton") continue;
+                    left = Math.Min(left, (int)r.Left);
+                    right = Math.Max(right, (int)r.Right);
+                }
+            iconsLeft = left;
+            iconsRight = right;
+        }
+        catch (Exception) { } // Explorer is restarting or busy: keep the last positions. Any other failure only costs the automatic hiding
+    }
+
+    // Where the free part of the taskbar ends on the right, or 0 when the taskbar is not ready.
+    int TaskbarEnd()
+    {
+        Native.Rect tray, tasks;
+        if (!Native.GetWindowRect(Native.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null), out tray)) return 0;
+        // Windows 10 puts the news button between the task buttons and the tray
+        if (!Windows11 && Native.GetWindowRect(Native.FindWindowEx(taskbar, IntPtr.Zero, "ReBarWindow32", null), out tasks)) return Math.Min(tray.Left, tasks.Right);
+        return tray.Left;
+    }
+
+    // Hides the least important visible reading. False when only the essentials are left.
+    static bool HideNext(bool[] shown)
+    {
+        foreach (int i in HideOrder)
+        {
+            if (!shown[i] || i < Labels.Length && shown.Take(Labels.Length).Count(x => x) == 1) continue;
+            shown[i] = false;
+            return true;
+        }
+        return false;
+    }
+
+    public static bool SelfCheck()
+    {
+        var all = new[] { true, true, true, true, true, true, true, true, true };
+        int steps = 0;
+        while (HideNext(all)) steps++;
+        var onlyNet = new[] { false, false, false, false, false, true, false, false, false };
+        return steps == HideOrder.Length && all[Cpu] && all[Gpu] && !HideNext(onlyNet) && onlyNet[Net];
     }
 
     void Alert(bool cpuHot, bool gpuHot)
@@ -520,7 +587,7 @@ sealed class Bar : Form
 
     void UpdateTip()
     {
-        string text = overCamera ? "Take a screenshot" : sensors.Peaks;
+        string text = overCamera ? "Take a screenshot" : sensors.Peaks + hidden;
         if (tip.GetToolTip(this) != text) tip.SetToolTip(this, text);
     }
 
@@ -594,12 +661,9 @@ sealed class Bar : Form
     void Render()
     {
         StayAboveTaskbar();
-        Native.Rect bar, tray;
-        IntPtr trayWnd = Native.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
-        if (!Native.GetWindowRect(taskbar, out bar) || !Native.GetWindowRect(trayWnd, out tray)) return;
-        int end = tray.Left;
-        Native.Rect tasks; // Windows 10 puts the news button between the task buttons and the tray
-        if (!Windows11 && Native.GetWindowRect(Native.FindWindowEx(taskbar, IntPtr.Zero, "ReBarWindow32", null), out tasks)) end = Math.Min(end, tasks.Right);
+        Native.Rect bar;
+        int end = TaskbarEnd();
+        if (!Native.GetWindowRect(taskbar, out bar) || end == 0) return;
 
         float k = Native.GetDpiForWindow(taskbar) / 96f;
         int height = bar.Bottom - bar.Top;
@@ -612,9 +676,11 @@ sealed class Bar : Form
             fontScale = k;
         }
         bool light = LightTaskbar(), onLeft = OnLeft(), saved = DateTime.Now - shotTime < TimeSpan.FromSeconds(2);
+        int first = iconsLeft, last = iconsRight;
+        int room = first > last ? int.MaxValue : onLeft ? first - bar.Left : end - last;
         string now = string.Join("|", sensors.CpuName, sensors.CpuTemp, sensors.CpuLoad, sensors.GpuName, sensors.GpuTemp, sensors.GpuLoad, sensors.Ram, sensors.RamLoad, sensors.Vram, sensors.VramLoad,
             sensors.CpuPower, sensors.GpuPower, sensors.DiskUsed, sensors.DiskLoad, sensors.Upload, sensors.Download,
-            string.Join(",", labelColors), string.Join(",", shown), string.Join(",", limits), saved, light, onLeft, k, bar.Left, bar.Top, height, end);
+            string.Join(",", labelColors), string.Join(",", shown), string.Join(",", limits), saved, light, onLeft, k, bar.Left, bar.Top, height, end, room);
         if (now == drawn) return;
 
         Func<string, Font, int> size = (s, f) => (int)Math.Ceiling(measure.MeasureString(s, f, 9999, StringFormat.GenericTypographic).Width);
@@ -626,7 +692,7 @@ sealed class Bar : Form
         // Lay everything out from left to right first, because the bitmap needs the final width.
         var texts = new List<Action<Graphics>>();
         var separators = new List<int>();
-        int pen = gap;
+        int pen = gap, width;
         Action<string, Font, Color, int, float> put = (s, f, c, x, y) => texts.Add(g =>
         {
             using (var brush = new SolidBrush(c)) g.DrawString(s, f, brush, x, y, StringFormat.GenericTypographic);
@@ -646,50 +712,11 @@ sealed class Bar : Form
             pen += 2 * side;
         };
 
-        // Column widths fit the longest texts so the readings do not jump around.
-        if (shown[Cpu] || shown[Gpu])
-        {
-            float y1 = shown[Gpu] ? top : middle, y2 = shown[Cpu] ? bottom : middle;
-            if (shown[Cpu]) title(Cpu, pen, y1);
-            if (shown[Gpu]) title(Gpu, pen, y2);
-            pen += Math.Max(v("CPU"), v("GPU"));
-            if (shown[Names])
-            {
-                pen += gap;
-                if (shown[Cpu]) put(sensors.CpuName, font, strong, pen, y1);
-                if (shown[Gpu]) put(sensors.GpuName, font, strong, pen, y2);
-                pen += Math.Max(shown[Cpu] ? w(sensors.CpuName) : 0, shown[Gpu] ? w(sensors.GpuName) : 0);
-            }
-            pen += gap + v("100°C");
-            if (shown[Cpu]) right(sensors.CpuTemp, warn(sensors.CpuDegrees, limits[0], limits[1]), pen, y1);
-            if (shown[Gpu]) right(sensors.GpuTemp, warn(sensors.GpuDegrees, limits[2], limits[3]), pen, y2);
-            pen += gap + v("100%");
-            if (shown[Cpu]) right(sensors.CpuLoad, strong, pen, y1);
-            if (shown[Gpu]) right(sensors.GpuLoad, strong, pen, y2);
-            if (shown[Power])
-            {
-                pen += gap + v("888 W");
-                if (shown[Cpu]) right(sensors.CpuPower, strong, pen, y1);
-                if (shown[Gpu]) right(sensors.GpuPower, strong, pen, y2);
-            }
-        }
-        if (shown[Ram] || shown[Vram])
-        {
-            nextGroup();
-            float y1 = shown[Vram] ? top : middle, y2 = shown[Ram] ? bottom : middle;
-            if (shown[Ram]) title(Ram, pen, y1);
-            if (shown[Vram]) title(Vram, pen, y2);
-            pen += v(shown[Vram] ? "VRAM" : "RAM") + gap;
-            if (shown[Ram]) put(sensors.Ram, bold, strong, pen, y1);
-            if (shown[Vram]) put(sensors.Vram, bold, strong, pen, y2);
-            pen += v("188,8 / 188,8 GB") + gap + v("100%");
-            if (shown[Ram]) right(sensors.RamLoad, full(sensors.RamPercent), pen, y1);
-            if (shown[Vram]) right(sensors.VramLoad, full(sensors.VramPercent), pen, y2);
-        }
+        var fit = (bool[])shown.Clone(); // what is left after hiding what does not fit
         // Groups with one title and two short rows.
         Action<int, string, string, Color, string, string, int> pair = (i, name1, value1, color1, name2, value2, valueWidth) =>
         {
-            if (!shown[i]) return;
+            if (!fit[i]) return;
             nextGroup();
             title(i, pen, top);
             pen += v(Labels[i]) + gap;
@@ -699,20 +726,69 @@ sealed class Bar : Form
             right(value1, color1, pen, top);
             right(value2, strong, pen, bottom);
         };
-        pair(Disk, "used", sensors.DiskUsed, full(sensors.DiskPercent), "active", sensors.DiskLoad, Math.Max(v("888 / 888 GB"), v("8,88 / 8,88 TB")));
-        pair(Net, "↑", sensors.Upload, strong, "↓", sensors.Download, Math.Max(v("8888 KB/s"), v("888,8 MB/s")));
-
-        cameraLeft = int.MaxValue;
-        if (shown[Camera])
+        do
         {
-            nextGroup();
-            string glyph = saved ? "\uE73E" : "\uE722"; // check mark, camera
-            cameraLeft = pen - side;
-            put(glyph, icons, saved ? Shade(0x4ADE80, light) : strong, pen, (float)Math.Round((height - icons.GetHeight(measure)) / 2));
-            pen += size("\uE722", icons);
-        }
+            texts.Clear();
+            separators.Clear();
+            pen = gap;
+            // Column widths fit the longest texts so the readings do not jump around.
+            if (fit[Cpu] || fit[Gpu])
+            {
+                float y1 = fit[Gpu] ? top : middle, y2 = fit[Cpu] ? bottom : middle;
+                if (fit[Cpu]) title(Cpu, pen, y1);
+                if (fit[Gpu]) title(Gpu, pen, y2);
+                pen += Math.Max(v("CPU"), v("GPU"));
+                if (fit[Names])
+                {
+                    pen += gap;
+                    if (fit[Cpu]) put(sensors.CpuName, font, strong, pen, y1);
+                    if (fit[Gpu]) put(sensors.GpuName, font, strong, pen, y2);
+                    pen += Math.Max(fit[Cpu] ? w(sensors.CpuName) : 0, fit[Gpu] ? w(sensors.GpuName) : 0);
+                }
+                pen += gap + v("100°C");
+                if (fit[Cpu]) right(sensors.CpuTemp, warn(sensors.CpuDegrees, limits[0], limits[1]), pen, y1);
+                if (fit[Gpu]) right(sensors.GpuTemp, warn(sensors.GpuDegrees, limits[2], limits[3]), pen, y2);
+                pen += gap + v("100%");
+                if (fit[Cpu]) right(sensors.CpuLoad, strong, pen, y1);
+                if (fit[Gpu]) right(sensors.GpuLoad, strong, pen, y2);
+                if (fit[Power])
+                {
+                    pen += gap + v("888 W");
+                    if (fit[Cpu]) right(sensors.CpuPower, strong, pen, y1);
+                    if (fit[Gpu]) right(sensors.GpuPower, strong, pen, y2);
+                }
+            }
+            if (fit[Ram] || fit[Vram])
+            {
+                nextGroup();
+                float y1 = fit[Vram] ? top : middle, y2 = fit[Ram] ? bottom : middle;
+                if (fit[Ram]) title(Ram, pen, y1);
+                if (fit[Vram]) title(Vram, pen, y2);
+                pen += v(fit[Vram] ? "VRAM" : "RAM") + gap;
+                if (fit[Ram]) put(sensors.Ram, bold, strong, pen, y1);
+                if (fit[Vram]) put(sensors.Vram, bold, strong, pen, y2);
+                pen += v("188,8 / 188,8 GB") + gap + v("100%");
+                if (fit[Ram]) right(sensors.RamLoad, full(sensors.RamPercent), pen, y1);
+                if (fit[Vram]) right(sensors.VramLoad, full(sensors.VramPercent), pen, y2);
+            }
+            pair(Disk, "used", sensors.DiskUsed, full(sensors.DiskPercent), "active", sensors.DiskLoad, Math.Max(v("888 / 888 GB"), v("8,88 / 8,88 TB")));
+            pair(Net, "↑", sensors.Upload, strong, "↓", sensors.Download, Math.Max(v("8888 KB/s"), v("888,8 MB/s")));
 
-        int width = pen + gap;
+            cameraLeft = int.MaxValue;
+            if (fit[Camera])
+            {
+                nextGroup();
+                string glyph = saved ? "\uE73E" : "\uE722"; // check mark, camera
+                cameraLeft = pen - side;
+                put(glyph, icons, saved ? Shade(0x4ADE80, light) : strong, pen, (float)Math.Round((height - icons.GetHeight(measure)) / 2));
+                pen += size("\uE722", icons);
+            }
+            width = pen + gap;
+        } while (width > room && HideNext(fit));
+        string[] names = { "CPU", "GPU", "RAM", "VRAM", "DISK", "NET", "names", "power", "camera" };
+        string missing = string.Join(", ", names.Where((n, i) => shown[i] && !fit[i] && (i != Names && i != Power || fit[Cpu] || fit[Gpu])));
+        hidden = missing == "" ? "" : "\nNo room for: " + missing;
+
         using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppPArgb))
         {
             using (var g = Graphics.FromImage(bmp))

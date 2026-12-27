@@ -44,6 +44,8 @@ PawnIO gives administrator programs low-level hardware access. Some anti-cheat s
 - **Click the camera** to take a screenshot of the full screen (the monitor with the taskbar), the last active window or a selected area. It is saved as PNG in Downloads and copied to the clipboard. Esc or the right button cancels a selection.
 - **Right-click** and open **Show** to choose what is visible.
 
+When the taskbar icons leave too little room, readings are hidden in this order: names, NET, DISK, power, VRAM, RAM, camera. Hover over the bar to see what is hidden. They come back when there is room again. CPU and GPU always stay.
+
 ## Colors
 
 A CPU or GPU temperature turns orange above 60°C and red above 80°C. Change the limits in the right-click menu under **Temperature limits**.
