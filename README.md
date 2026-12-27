@@ -41,7 +41,7 @@ PawnIO gives administrator programs low-level hardware access. Some anti-cheat s
 
 - **Click** the readings to open Task Manager.
 - **Hover** over them to see the highest CPU and GPU temperature since the program started. **Reset highest temperatures** in the right-click menu starts over.
-- **Click the camera** to take a screenshot of the full screen (the monitor with the taskbar), the last active window or a selected area. It is saved as PNG in Downloads and copied to the clipboard. Esc or the right button cancels a selection.
+- **Click the camera** to take a screenshot of the full screen (the monitor you clicked on), the last active window or a selected area. It is saved as PNG in Downloads and copied to the clipboard. Esc or the right button cancels a selection.
 - **Right-click** and open **Show** to choose what is visible.
 
 When the taskbar icons leave too little room, readings are hidden in this order: names, NET, DISK, power, VRAM, RAM, camera. Hover over the bar to see what is hidden. They come back when there is room again. CPU and GPU always stay.
@@ -67,6 +67,10 @@ Right-click the readings to choose:
 
 The installer can set it too: `install.ps1 -Position Left`.
 
+## Several monitors
+
+The readings appear on the taskbar of every monitor. To have them on the main monitor only, turn off **Show my taskbar on all displays** in the Windows taskbar settings.
+
 ## Uninstall
 
 In PowerShell as administrator:
@@ -82,7 +86,7 @@ Then remove PawnIO in **Settings > Apps**, unless another program uses it.
 
 ## Limitations
 
-Main taskbar only. GPU readings come from the first NVIDIA card.
+GPU readings come from the first NVIDIA card.
 
 ## License
 
