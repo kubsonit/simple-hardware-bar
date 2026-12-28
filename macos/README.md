@@ -10,7 +10,9 @@ The macOS version of Simple Hardware Bar: the same live readings, in the menu ba
 
 Readings that are not available show `–`.
 
-## Build and install
+## Install
+
+Download the package from [Releases](https://github.com/kubsonit/simple-hardware-bar/releases/tag/macos-1.0.0) and open it, or build it yourself:
 
 ```sh
 xcode-select --install   # only if the command line tools are missing
