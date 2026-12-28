@@ -1,0 +1,11 @@
+#!/bin/sh
+# Writes one reading to the installer log (Window > Installer Log), then starts the program for the user at the screen.
+app="$2/Simple Hardware Bar.app"
+"$app/Contents/MacOS/SimpleHardwareBar" --dump
+if [ "$(id -u)" = 0 ]; then
+    user=$(/usr/bin/stat -f %Su /dev/console)
+    [ "$user" = root ] || /bin/launchctl asuser "$(id -u "$user")" /usr/bin/sudo -u "$user" /usr/bin/open "$app"
+else
+    /usr/bin/open "$app"
+fi
+exit 0

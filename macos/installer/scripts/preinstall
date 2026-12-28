@@ -1,0 +1,4 @@
+#!/bin/sh
+# An update replaces the program, so the running one has to go first.
+/usr/bin/killall SimpleHardwareBar 2>/dev/null
+exit 0
