@@ -6,5 +6,5 @@
     <volume-check><allowed-os-versions><os-version min="13.0"/></allowed-os-versions></volume-check>
     <choices-outline><line choice="app"/></choices-outline>
     <choice id="app" title="Simple Hardware Bar"><pkg-ref id="io.github.kubsonit.simple-hardware-bar"/></choice>
-    <pkg-ref id="io.github.kubsonit.simple-hardware-bar" version="1.0.0">#app.pkg</pkg-ref>
+    <pkg-ref id="io.github.kubsonit.simple-hardware-bar" version="1.0.1">#app.pkg</pkg-ref>
 </installer-gui-script>

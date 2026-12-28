@@ -12,12 +12,12 @@ Readings that are not available show `–`.
 
 ## Install
 
-Download the package from [Releases](https://github.com/kubsonit/simple-hardware-bar/releases/tag/macos-1.0.0) and open it, or build it yourself:
+Download the package from [Releases](https://github.com/kubsonit/simple-hardware-bar/releases) and open it, or build it yourself:
 
 ```sh
 xcode-select --install   # only if the command line tools are missing
 sh macos/build.sh
-open macos/build/SimpleHardwareBar-1.0.0.pkg
+open macos/build/SimpleHardwareBar-1.0.1.pkg
 ```
 
 The installer offers all users (asks for an administrator) or only you (goes to `~/Applications`). It starts the program and adds it to the login items. One reading is written to the installer log.

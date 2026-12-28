@@ -9,7 +9,7 @@ A small native hardware monitor that is always in view. There are two versions, 
 | Hardware | Intel processor, NVIDIA graphics card | M-series processor (tested on an M4 Pro) |
 | Source | [`SimpleHardwareBar.cs`](SimpleHardwareBar.cs), C# with WinForms | [`macos/SimpleHardwareBar.m`](macos/SimpleHardwareBar.m), Objective-C with AppKit |
 | Compiler | the one that ships with Windows (.NET Framework 4) | Apple's command line tools |
-| Installer | PowerShell script | [`.pkg` to download](https://github.com/kubsonit/simple-hardware-bar/releases/tag/macos-1.0.0) |
+| Installer | PowerShell script | [`.pkg` to download](https://github.com/kubsonit/simple-hardware-bar/releases) |
 | Administrator rights | yes, to read the CPU temperature and power | no |
 | Instructions | [below](#windows) | [macos/README.md](macos/README.md) |
 
